@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>AI Voice Studio</title>
+  <meta name="description" content="Clean AI chat, 339 natural voices, one-click video scripts, and studio audio editor." />
+  <meta name="theme-color" content="#FFFFFF" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/static/icon.svg" />
+  <link rel="apple-touch-icon" href="/static/icon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+
+  <!-- WAKE-UP BANNER (Shown if server takes >3s) -->
+  <div id="wakeupBanner" class="wakeup-banner" style="display:none;">
+    <span class="spinner"></span>
+    <span>Waking up cloud server, please wait ~30–50s...</span>
+  </div>
+
+  <!-- TOAST CONTAINER -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- AUTH SCREEN (Email + Password Sign Up / Log In) -->
+  <main id="authScreen" class="auth-screen" style="display:none;">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <img src="/static/icon.svg" alt="AI Voice Studio" class="brand-icon" />
+        <div>
+          <h1 class="auth-title">AI Voice Studio</h1>
+          <p class="auth-sub">Smart chat, natural voices &amp; audio editor</p>
+        </div>
+      </div>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="authTabLogin" class="auth-tab active" onclick="setAuthMode('login')">Log In</button>
+        <button id="authTabSignup" class="auth-tab" onclick="setAuthMode('signup')">Sign Up</button>
+      </div>
+
+      <form id="authForm" onsubmit="handleAuthSubmit(event)">
+        <div id="authNameWrap" class="field" style="display:none;">
+          <label for="authName">Name</label>
+          <input id="authName" class="input" type="text" placeholder="Your name" autocomplete="name" />
+        </div>
+        <div class="field">
+          <label for="authEmail">Email</label>
+          <input id="authEmail" class="input" type="text" placeholder="you@example.com" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="authPassword">Password</label>
+          <input id="authPassword" class="input" type="password" placeholder="Enter your password" autocomplete="current-password" required />
+        </div>
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit" style="width:100%;padding:12px;">
+          Log In
+        </button>
+        <div id="authError" class="auth-error" style="display:none;"></div>
+      </form>
+
+      <p class="auth-hint">
+        Your chats, audio library, and settings are strictly isolated per account.
+      </p>
+    </div>
+  </main>
+
+  <!-- MAIN APP SHELL -->
+  <div id="appShell" class="app-shell" style="display:none;">
+    <!-- TOP HEADER -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="icon-btn mobile-only" onclick="toggleSidebar()" aria-label="Open menu">☰</button>
+        <img src="/static/icon.svg" alt="" class="brand-icon brand-icon-sm" />
+        <span class="app-name">AI Voice Studio</span>
+        <span id="statusPill" class="status-pill" title="Connection status">
+          <span class="status-dot"></span>
+          <span>Connected<span class="status-txt-long"> • Ready</span></span>
+        </span>
+      </div>
+      <div class="topbar-right">
+        <button class="icon-btn mobile-ctrl-btn" style="display:none;" onclick="toggleInspector()" title="Controls" aria-label="Open controls">🎛️</button>
+        <button id="themeToggleBtn" class="icon-btn" onclick="toggleTheme()" title="Toggle dark mode" aria-label="Toggle theme">🌙</button>
+        <button class="icon-btn" onclick="openSettings()" title="Settings" aria-label="Settings">⚙️</button>
+      </div>
+    </header>
+
+    <!-- DRAWER BACKDROP -->
+    <div id="drawerBackdrop" class="drawer-backdrop" onclick="closeDrawers()"></div>
+
+    <!-- 3-COLUMN WORKSPACE -->
+    <div class="workspace">
+      <!-- LEFT SIDEBAR -->
+      <aside id="sidebar" class="sidebar">
+        <nav class="nav-section" aria-label="Primary navigation">
+          <button class="nav-item active" data-view="chat" onclick="switchView('chat')">
+            <span class="nav-ico">💬</span><span>AI Chat</span>
+          </button>
+          <button class="nav-item" data-view="voices" onclick="switchView('voices')">
+            <span class="nav-ico">🎙️</span><span>Voices</span>
+          </button>
+          <button class="nav-item" data-view="script" onclick="switchView('script')">
+            <span class="nav-ico">🎬</span><span>Video Script</span>
+          </button>
+          <button class="nav-item" data-view="editor" onclick="switchView('editor')">
+            <span class="nav-ico">✂️</span><span>Audio Editor</span>
+          </button>
+          <button class="nav-item" data-view="library" onclick="switchView('library')">
+            <span class="nav-ico">📚</span><span>Library</span>
+          </button>
+        </nav>
+
+        <!-- CHAT HISTORY LIST -->
+        <div class="chat-history-panel">
+          <div class="chat-hist-head">
+            <span class="chat-hist-title">Chats</span>
+            <button class="btn btn-tonal btn-xs" onclick="createNewChat()">+ New Chat</button>
+          </div>
+          <input id="chatSearchInput" class="input chat-search-input" type="search" placeholder="Search chats..." oninput="renderChatHistoryList()" />
+          <div id="chatHistoryList" class="chat-hist-list"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="user-chip">
+            <div id="userAvatar" class="user-avatar">U</div>
+            <div class="user-meta">
+              <div id="userDisplayName" class="user-name">User</div>
+              <div id="userDisplayEmail" class="user-email">email</div>
+            </div>
+          </div>
+          <button class="icon-btn" onclick="logout()" title="Log Out" aria-label="Log Out">↪</button>
+        </div>
+      </aside>
+
+      <!-- CENTER WORKSPACE -->
+      <main id="mainContent" class="main-content">
+
+        <!-- TAB 1: AI CHAT -->
+        <section id="view-chat" class="view active">
+          <div id="chatMessages" class="chat-messages"></div>
+
+          <div class="chat-composer-wrap">
+            <div id="composerAttachments" class="composer-attachments"></div>
+            <div class="composer-box">
+              <textarea
+                id="chatInput"
+                class="composer-input"
+                rows="1"
+                placeholder="Ask anything in Hindi, Hinglish, or English..."
+                oninput="autoGrowInput(this); saveDrafts();"
+              ></textarea>
+              <div class="composer-bar">
+                <div class="composer-tools">
+                  <label class="tool-pill" title="Attach Photo">
+                    📷 <span>Photo</span>
+                    <input id="chatPhotoInput" type="file" accept="image/*" style="display:none;" onchange="handlePhotoSelected(this)" />
+                  </label>
+                  <label class="tool-pill" title="Attach File (TXT, PDF, code)">
+                    📎 <span>File</span>
+                    <input id="chatFileInput" type="file" accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.java,.cpp,.c,.pdf" style="display:none;" onchange="handleFileSelected(this)" />
+                  </label>
+                  <button id="micBtn" class="tool-pill" type="button" onclick="toggleMic()" title="Voice input">
+                    🎤 <span id="micLabel">Mic</span>
+                  </button>
+                  <button id="micLangBtn" class="lang-toggle" type="button" onclick="toggleMicLang()" title="Speech language">hi-IN</button>
+                </div>
+                <button id="chatSendBtn" class="send-btn" type="button" onclick="handleSendOrStopChat()" title="Send message">↑</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: VOICES (309 NEURAL + 30 GEMINI = 339) -->
+        <section id="view-voices" class="view">
+          <div class="view-scroll">
+            <div class="view-header">
+              <div>
+                <h1>Voices</h1>
+                <p id="voicesSubtitle">Browse and preview all available natural voices</p>
+              </div>
+              <span id="voicesCountPill" class="status-pill">339 Voices</span>
+            </div>
+
+            <!-- QUICK GENERATE BAR -->
+            <div class="card">
+              <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
+                <label for="voiceScriptInput" style="font-size:13px;font-weight:600;">Text to Speak</label>
+                <span id="activeVoiceBadge" style="font-size:12px;color:var(--accent-text);font-weight:600;"></span>
+              </div>
+              <textarea id="voiceScriptInput" class="textarea" placeholder="Paste or type your Hindi, Hinglish, or English script here..." oninput="updateVoiceStats(); saveDrafts();"></textarea>
+              <div class="row-wrap" style="justify-content:space-between;margin-top:8px;">
+                <span id="voiceScriptStats" style="font-size:12px;color:var(--text-muted);">0 words • ~0s</span>
+                <div class="row-wrap">
+                  <button class="btn btn-outline btn-sm" onclick="previewActiveVoice()">▶ Preview Voice</button>
+                  <button id="btnGenerateVoice" class="btn btn-primary btn-sm" onclick="generateVoiceover()">Generate Voice</button>
+                </div>
+              </div>
+              <div id="ttsProgressBox" class="progress-box" style="display:none;">
+                <span id="ttsProgressText" style="font-size:12.5px;font-weight:600;color:var(--accent-text);">Preparing...</span>
+                <div class="progress-bar-bg"><div id="ttsProgressFill" class="progress-bar-fill"></div></div>
+                <button class="btn btn-danger-outline btn-xs" onclick="cancelTtsGeneration()">Stop</button>
+              </div>
+            </div>
+
+            <!-- SEARCH & FILTERS -->
+            <div class="row-wrap" style="margin-bottom:10px;">
+              <input id="voiceSearchInput" class="input" type="search" placeholder="Search voice name, language, accent..." style="flex:1;min-width:200px;" oninput="renderVoicesGrid()" />
+              <select id="voiceGenderFilter" class="select" style="width:auto;min-width:120px;" onchange="renderVoicesGrid()">
+                <option value="all">All Genders</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+              </select>
+            </div>
+            <div id="voiceFilterChips" class="chip-row">
+              <button class="chip active" data-vf="all" onclick="setVoiceFilter('all', this)">All</button>
+              <button class="chip" data-vf="Hindi" onclick="setVoiceFilter('Hindi', this)">Hindi</button>
+              <button class="chip" data-vf="Multilingual" onclick="setVoiceFilter('Multilingual', this)">Multilingual</button>
+              <button class="chip" data-vf="English" onclick="setVoiceFilter('English', this)">English</button>
+              <button class="chip" data-vf="Indian" onclick="setVoiceFilter('Indian', this)">Indian</button>
+              <button class="chip" data-vf="neural" onclick="setVoiceFilter('neural', this)">Microsoft Neural</button>
+              <button class="chip" data-vf="gemini" onclick="setVoiceFilter('gemini', this)">Gemini</button>
+            </div>
+
+            <div id="voicesGrid" class="voice-grid"></div>
+            <div id="voicesLoadMoreWrap" style="text-align:center;margin-top:16px;display:none;">
+              <button class="btn btn-outline btn-sm" onclick="showMoreVoices()">Show More Voices</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: VIDEO SCRIPT (1-CLICK 45s HINGLISH + SEO PACK) -->
+        <section id="view-script" class="view">
+          <div class="view-scroll">
+            <div class="view-header">
+              <div>
+                <h1>Video Script</h1>
+                <p>One-click 45-second Hinglish script, hook, SEO title, description, tags &amp; hashtags</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="field">
+                <label for="scriptTopicInput">Video Topic</label>
+                <textarea id="scriptTopicInput" class="textarea" style="min-height:80px;" placeholder="e.g., Why airplanes never fly over Tibet? or Space me cold welding kaise hoti hai?" oninput="saveDrafts()"></textarea>
+              </div>
+              <div class="grid-3">
+                <div class="field">
+                  <label for="scriptLangSelect">Language</label>
+                  <select id="scriptLangSelect" class="select">
+                    <option value="Hinglish (Devanagari + English)">Hinglish (Devanagari)</option>
+                    <option value="Hinglish (Roman Script)">Hinglish (Roman)</option>
+                    <option value="Pure Hindi (Devanagari)">Pure Hindi</option>
+                    <option value="English">English</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="scriptDurationSelect">Length</label>
+                  <select id="scriptDurationSelect" class="select">
+                    <option value="45" selected>45 sec (~110 words)</option>
+                    <option value="30">30 sec (~75 words)</option>
+                    <option value="60">60 sec (~145 words)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="scriptNicheSelect">Style / Niche</label>
+                  <select id="scriptNicheSelect" class="select">
+                    <option>Science &amp; Facts</option>
+                    <option>Tech &amp; AI</option>
+                    <option>History &amp; Mystery</option>
+                    <option>Finance &amp; Money</option>
+                    <option>Motivation</option>
+                    <option>Storytelling</option>
+                  </select>
+                </div>
+              </div>
+              <button id="btnGenerateScript" class="btn btn-primary" onclick="generateVideoScript()" style="width:100%;">
+                Generate Video Script Pack
+              </button>
+            </div>
+
+            <!-- GENERATED PACK -->
+            <div id="scriptPackCard" style="display:none;">
+              <div class="card">
+                <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
+                  <h3 style="margin:0;font-size:15px;">Spoken Voiceover Script</h3>
+                  <span id="scriptPackStats" style="font-size:12px;color:var(--text-muted);"></span>
+                </div>
+                <div id="scriptHookBox" class="hook-box"></div>
+                <textarea id="scriptPackBody" class="textarea" style="min-height:135px;" oninput="updateScriptPackStats(); saveDrafts();"></textarea>
+                <div class="row-wrap" style="margin-top:12px;">
+                  <select id="scriptQuickVoice" class="select" style="flex:1;min-width:190px;" onchange="onQuickVoiceDropdownChange(this.value)"></select>
+                  <button class="btn btn-outline btn-sm" onclick="previewQuickDropdownVoice('scriptQuickVoice')">▶ Preview</button>
+                  <button class="btn btn-primary btn-sm" onclick="sendScriptPackToVoice()">Send to Voice</button>
+                  <button class="btn btn-tonal btn-sm" onclick="copyTextEl('scriptPackBody', 'Script copied')">Copy</button>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="field">
+                  <div class="row-wrap" style="justify-content:space-between;">
+                    <label for="scriptSeoTitle">SEO Title</label>
+                    <button class="btn btn-outline btn-xs" onclick="copyTextEl('scriptSeoTitle', 'Title copied')">Copy</button>
+                  </div>
+                  <input id="scriptSeoTitle" class="input" />
+                </div>
+                <div class="field">
+                  <div class="row-wrap" style="justify-content:space-between;">
+                    <label for="scriptSeoDesc">Description</label>
+                    <button class="btn btn-outline btn-xs" onclick="copyTextEl('scriptSeoDesc', 'Description copied')">Copy</button>
+                  </div>
+                  <textarea id="scriptSeoDesc" class="textarea" style="min-height:76px;"></textarea>
+                </div>
+                <div class="field">
+                  <div class="row-wrap" style="justify-content:space-between;">
+                    <label>Hashtags</label>
+                    <button class="btn btn-outline btn-xs" onclick="copyCurrentHashtags()">Copy Hashtags</button>
+                  </div>
+                  <div id="scriptHashtagsWrap" class="tag-list"></div>
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <div class="row-wrap" style="justify-content:space-between;">
+                    <label for="scriptSeoTags">Tags</label>
+                    <button class="btn btn-outline btn-xs" onclick="copyTextEl('scriptSeoTags', 'Tags copied')">Copy Tags</button>
+                  </div>
+                  <textarea id="scriptSeoTags" class="textarea" style="min-height:60px;"></textarea>
+                </div>
+                <button class="btn btn-tonal btn-sm" onclick="copyFullScriptPack()">Copy Complete SEO Pack</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: AUDIO EDITOR -->
+        <section id="view-editor" class="view">
+          <div class="view-scroll">
+            <div class="view-header">
+              <div>
+                <h1>Audio Editor</h1>
+                <p>Trim start/end, remove silence, and apply studio mastering</p>
+              </div>
+              <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                Upload Audio
+                <input type="file" accept="audio/*" style="display:none;" onchange="loadLocalAudioIntoEditor(this)" />
+              </label>
+            </div>
+
+            <div class="card">
+              <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px;">
+                <div>
+                  <strong id="editorClipTitle" style="font-size:14.5px;">No clip selected</strong>
+                  <div id="editorClipMeta" style="font-size:12px;color:var(--text-muted);">Open a clip from Library, generate a voiceover, or upload an audio file.</div>
+                </div>
+                <div class="row-wrap">
+                  <button class="btn btn-outline btn-sm" onclick="previewEditorSelection()" id="btnEditorPreview" disabled>▶ Play Selection</button>
+                  <button class="btn btn-outline btn-sm" onclick="resetTrimHandles()" id="btnEditorReset" disabled>Reset</button>
+                </div>
+              </div>
+
+              <div id="waveEditor" class="wave-editor">
+                <canvas id="editorCanvas"></canvas>
+                <div id="trimMaskLeft" class="trim-mask" style="left:0;width:0;"></div>
+                <div id="trimMaskRight" class="trim-mask" style="right:0;width:0;"></div>
+                <div id="handleLeft" class="trim-handle" style="left:0%;" title="Drag to set start"></div>
+                <div id="handleRight" class="trim-handle" style="left:100%;" title="Drag to set end"></div>
+              </div>
+
+              <div class="row-wrap" style="justify-content:space-between;font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+                <span>Start: <strong id="trimStartLabel">0.00s</strong></span>
+                <span>Selection: <strong id="trimDurLabel">0.00s</strong></span>
+                <span>End: <strong id="trimEndLabel">0.00s</strong></span>
+              </div>
+
+              <div class="row-wrap">
+                <button id="btnApplyTrim" class="btn btn-primary btn-sm" onclick="applyEditorProcess(false)" disabled>Apply Trim &amp; Save</button>
+                <button id="btnRemoveSilence" class="btn btn-tonal btn-sm" onclick="applyEditorProcess(true)" disabled>Auto-Remove Silence</button>
+                <span style="font-size:12px;color:var(--text-muted);">Applies studio controls from the right panel.</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: LIBRARY -->
+        <section id="view-library" class="view">
+          <div class="view-scroll">
+            <div class="view-header">
+              <div>
+                <h1>Library</h1>
+                <p>All your saved audio clips, stored privately on this device</p>
+              </div>
+              <span id="libraryCountPill" class="status-pill">0 Clips</span>
+            </div>
+
+            <div class="row-wrap" style="margin-bottom:14px;">
+              <input id="libSearchInput" class="input" type="search" placeholder="Search title, script, voice..." style="flex:1;min-width:190px;" oninput="renderLibrary()" />
+              <select id="libVoiceFilter" class="select" style="width:auto;min-width:150px;" onchange="renderLibrary()">
+                <option value="all">All Voices</option>
+              </select>
+              <select id="libSortSelect" class="select" style="width:auto;min-width:130px;" onchange="renderLibrary()">
+                <option value="newest">Newest First</option>
+                <option value="oldest">Oldest First</option>
+              </select>
+            </div>
+
+            <div id="libraryList"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- RIGHT CONTEXTUAL INSPECTOR -->
+      <aside id="inspector" class="inspector">
+        <div class="insp-head">
+          <span id="inspectorTitle">Controls</span>
+          <button class="icon-btn mobile-ctrl-btn" style="display:none;width:28px;height:28px;font-size:14px;" onclick="toggleInspector()">✕</button>
+        </div>
+
+        <!-- CHAT CONTROLS -->
+        <div id="inspChat">
+          <div class="insp-section">
+            <div class="insp-title">Assistant Mode</div>
+            <div id="personaChips" class="chip-row"></div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="customSystemPrompt">Custom Instructions</label>
+              <textarea id="customSystemPrompt" class="textarea" style="min-height:84px;font-size:12.5px;" placeholder="Optional style or rules for the AI..." oninput="saveUserSettings()"></textarea>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-title">Model</div>
+            <select id="chatModelSelect" class="select" onchange="saveUserSettings()"></select>
+            <p style="font-size:11.5px;color:var(--text-muted);margin:8px 0 0;">
+              Auto switches seamlessly if a provider reaches its limit.
+            </p>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-title">Voice-to-Voice</div>
+            <label class="toggle-row">
+              <span>Auto-Speak Reply</span>
+              <input id="autoSpeakToggle" type="checkbox" onchange="saveUserSettings()" />
+            </label>
+            <div class="field" style="margin-top:6px;margin-bottom:0;">
+              <label for="chatVoiceSelect">Reply Voice</label>
+              <div class="row-wrap" style="flex-wrap:nowrap;">
+                <select id="chatVoiceSelect" class="select" style="flex:1;min-width:0;font-size:12.5px;padding:7px 9px;" onchange="onQuickVoiceDropdownChange(this.value)"></select>
+                <button class="icon-btn" style="width:32px;height:32px;font-size:13px;" onclick="previewQuickDropdownVoice('chatVoiceSelect')" title="Preview voice">▶</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- AUDIO & VOICE CONTROLS -->
+        <div id="inspAudio" style="display:none;">
+          <div class="insp-section">
+            <div class="insp-title">Voice &amp; Emotion</div>
+            <div class="field" style="margin-bottom:10px;">
+              <label for="ctrlVoiceSelect">Active Voice</label>
+              <div class="row-wrap" style="flex-wrap:nowrap;">
+                <select id="ctrlVoiceSelect" class="select" style="flex:1;min-width:0;font-size:12.5px;padding:7px 9px;" onchange="onQuickVoiceDropdownChange(this.value)"></select>
+                <button class="icon-btn" style="width:32px;height:32px;font-size:13px;" onclick="previewQuickDropdownVoice('ctrlVoiceSelect')" title="Preview voice">▶</button>
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="emotionSelect">Emotion / Style</label>
+              <select id="emotionSelect" class="select" onchange="saveUserSettings()"></select>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <div class="insp-title">Studio Mastering</div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Speed</span><strong id="valSpeed">1.00x</strong></div>
+              <input id="slSpeed" class="m3-range" type="range" min="0.5" max="2.0" step="0.05" value="1.0" oninput="syncAudioControls()" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Pitch</span><strong id="valPitch">0 Hz</strong></div>
+              <input id="slPitch" class="m3-range" type="range" min="-120" max="120" step="5" value="0" oninput="syncAudioControls()" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Pause Duration</span><strong id="valPause">0.25s</strong></div>
+              <input id="slPause" class="m3-range" type="range" min="0.2" max="2.0" step="0.05" value="0.25" oninput="syncAudioControls()" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Gain</span><strong id="valGain">0.0 dB</strong></div>
+              <input id="slGain" class="m3-range" type="range" min="-6" max="12" step="0.5" value="0" oninput="syncAudioControls()" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Warmth</span><strong id="valWarmth">20%</strong></div>
+              <input id="slWarmth" class="m3-range" type="range" min="0" max="100" step="5" value="20" oninput="syncAudioControls()" />
+            </div>
+            <div class="slider-field">
+              <div class="slider-top"><span>Clarity</span><strong id="valClarity">25%</strong></div>
+              <input id="slClarity" class="m3-range" type="range" min="0" max="100" step="5" value="25" oninput="syncAudioControls()" />
+            </div>
+            <label class="toggle-row">
+              <span>Auto-Noise Reduction</span>
+              <input id="tgNoise" type="checkbox" checked onchange="saveUserSettings()" />
+            </label>
+            <label class="toggle-row">
+              <span>Auto-Remove Silence</span>
+              <input id="tgSilence" type="checkbox" onchange="saveUserSettings()" />
+            </label>
+            <label class="toggle-row">
+              <span>YouTube -15 LUFS Loudness</span>
+              <input id="tgLoud" type="checkbox" checked onchange="saveUserSettings()" />
+            </label>
+            <button class="btn btn-outline btn-xs" style="width:100%;margin-top:8px;" onclick="resetAudioControls()">Reset Controls</button>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- DISMISSABLE BOTTOM AUDIO PLAYER (Hidden when no audio loaded) -->
+    <div id="bottomPlayer" class="bottom-player" role="region" aria-label="Audio player">
+      <div class="player-row">
+        <button id="playerPlayBtn" class="send-btn" style="width:36px;height:36px;font-size:14px;" onclick="togglePlayerPlay()" aria-label="Play or pause">▶</button>
+        <div class="player-info">
+          <div id="playerTitle" class="player-title">Clip</div>
+          <div id="playerSub" class="player-sub">Voice</div>
+        </div>
+        <div class="player-seek">
+          <span id="playerTimeCur" class="player-time">0:00</span>
+          <input id="playerSeekBar" class="m3-range" type="range" min="0" max="100" step="0.1" value="0" oninput="seekPlayer(this.value)" />
+          <span id="playerTimeDur" class="player-time">0:00</span>
+        </div>
+        <div class="player-actions">
+          <button id="playerSpeedBtn" class="btn btn-outline btn-xs" onclick="cyclePlayerSpeed()">1x</button>
+          <button class="btn btn-outline btn-xs" onclick="downloadCurrentClip('mp3')" title="Download MP3">⬇ MP3</button>
+          <button class="btn btn-outline btn-xs" onclick="downloadCurrentClip('wav')" title="Download WAV">⬇ WAV</button>
+          <button id="playerTrimBtn" class="btn btn-outline btn-xs" onclick="openCurrentClipInEditor()" title="Trim">✂️</button>
+          <button id="playerDeleteBtn" class="btn btn-danger-outline btn-xs" onclick="deleteCurrentClip()" title="Delete">🗑</button>
+          <button class="icon-btn" style="width:28px;height:28px;font-size:14px;" onclick="dismissPlayer()" title="Close player" aria-label="Close player">✕</button>
+        </div>
+      </div>
+      <audio id="mainAudio" preload="auto" style="display:none;"></audio>
+    </div>
+
+    <!-- MOBILE BOTTOM NAV (<768px) -->
+    <nav class="bottom-nav" aria-label="Mobile navigation">
+      <button class="bnav-btn active" data-view="chat" onclick="switchView('chat')">
+        <span class="ico">💬</span><span>Chat</span>
+      </button>
+      <button class="bnav-btn" data-view="voices" onclick="switchView('voices')">
+        <span class="ico">🎙️</span><span>Voices</span>
+      </button>
+      <button class="bnav-btn" data-view="script" onclick="switchView('script')">
+        <span class="ico">🎬</span><span>Script</span>
+      </button>
+      <button class="bnav-btn" data-view="editor" onclick="switchView('editor')">
+        <span class="ico">✂️</span><span>Editor</span>
+      </button>
+      <button class="bnav-btn" data-view="library" onclick="switchView('library')">
+        <span class="ico">📚</span><span>Library</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <div id="settingsModal" class="modal-backdrop" onclick="if(event.target===this) closeSettings()">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+      <div class="modal-head">
+        <h2 id="settingsModalTitle">Settings</h2>
+        <button class="icon-btn" onclick="closeSettings()" aria-label="Close settings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-section">
+          <h3>Account &amp; Appearance</h3>
+          <p id="settingsAccountInfo">Signed in</p>
+          <div class="row-wrap">
+            <button class="btn btn-outline btn-sm" onclick="toggleTheme()">Toggle Light / Dark</button>
+            <button class="btn btn-danger-outline btn-sm" onclick="logout()">Log Out</button>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <h3>Connection Status</h3>
+          <div id="settingsServerStatus" style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px;">Checking...</div>
+          <button class="btn btn-outline btn-xs" onclick="resetServerCooldowns()">Refresh Key Pool</button>
+        </div>
+
+        <div class="modal-section">
+          <h3>Optional Personal API Keys</h3>
+          <p>Stored only in your browser for this account. Leave blank to use the server's built-in keys (`GEMINI_API_KEY`, `GEMINI_API_KEY_2`, `OPENROUTER_API_KEY`, `OPENROUTER_API_KEY_2`).</p>
+          <div class="field">
+            <label for="keyGem1">GEMINI_API_KEY</label>
+            <input id="keyGem1" class="input" type="password" placeholder="Optional override..." />
+          </div>
+          <div class="field">
+            <label for="keyGem2">GEMINI_API_KEY_2</label>
+            <input id="keyGem2" class="input" type="password" placeholder="Optional backup..." />
+          </div>
+          <div class="field">
+            <label for="keyOr1">OPENROUTER_API_KEY</label>
+            <input id="keyOr1" class="input" type="password" placeholder="Optional override..." />
+          </div>
+          <div class="field">
+            <label for="keyOr2">OPENROUTER_API_KEY_2</label>
+            <input id="keyOr2" class="input" type="password" placeholder="Optional backup..." />
+          </div>
+          <button class="btn btn-primary btn-sm" onclick="savePersonalKeys()">Save Keys</button>
+        </div>
+
+        <div class="modal-section">
+          <h3>Backup, Restore &amp; Storage</h3>
+          <div id="storageStats" style="font-size:12.5px;color:var(--text-secondary);">Calculating storage...</div>
+          <div class="storage-bar"><div id="storageBarFill" class="storage-bar-fill"></div></div>
+          <div class="row-wrap" style="margin-top:10px;">
+            <button class="btn btn-outline btn-sm" onclick="exportBackup()">Export Backup (JSON)</button>
+            <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+              Import Backup
+              <input type="file" accept="application/json" style="display:none;" onchange="importBackup(this)" />
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

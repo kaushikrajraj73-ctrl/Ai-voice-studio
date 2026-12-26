@@ -1,0 +1,18 @@
+{
+  "name": "AI Voice Studio",
+  "short_name": "Voice Studio",
+  "description": "Clean AI chat, 339 natural voices, one-click video scripts, and studio audio editor.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

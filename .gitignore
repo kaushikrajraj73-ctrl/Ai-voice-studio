@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+studio_data/
+*.db
+.env
+custom_voices/
