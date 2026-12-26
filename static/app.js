@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
   customSystemPrompt: '',
   model: 'auto',
   autoSpeak: false,
-  voiceId: 'hi-IN-MadhurNeural',
+  voiceId: 'hi-IN-SwaraNeural',
   voiceProvider: 'neural',
   ttsModel: 'gemini-2.5-flash-preview-tts',
   emotion: 'neutral',
@@ -49,7 +49,8 @@ const STATE = {
   chats: [],
   activeChatId: null,
   pendingPhoto: null, // { dataUrl, b64, mime, name }
-  pendingFile: null,  // { name, text, chars }
+  pendingFile: null,  // { name, text, chars, mime }
+  pendingVideo: null, // { name, frames: [{dataUrl, b64, mime, timestamp_sec}], durationSec, resolution, metaText }
   chatAbort: null,
   chatStreaming: false,
 
@@ -81,6 +82,7 @@ const STATE = {
   speakAbort: null,
   speakAudio: null,
   speakBlobUrl: null,
+  listenMemCache: new Map(), // cacheKey -> { blob, url, createdAt }
 
   objectUrls: new Set(),
 };
@@ -172,8 +174,10 @@ function stripMarkdownForSpeech(md) {
   return String(md || '')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
-    .replace(/[#*_~>]/g, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\((?:[^)]+)\)/g, '$1')
+    .replace(/https?:\/\/\S+|www\.\S+/gi, ' ')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE00}-\u{FE0F}\u{200D}]/gu, '')
+    .replace(/[#*_~>`|]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -333,6 +337,7 @@ function clearInMemorySessionUI() {
   if (STATE.ttsAbort) { STATE.ttsAbort.abort(); STATE.ttsAbort = null; }
   stopMic();
   stopSpeakingReply();
+  clearListenMemCache();
   dismissPlayer();
   stopPreviewAudio();
   clearPreviewMemCache();
@@ -349,6 +354,7 @@ function clearInMemorySessionUI() {
   STATE.clips = [];
   STATE.pendingPhoto = null;
   STATE.pendingFile = null;
+  STATE.pendingVideo = null;
   STATE.lastScriptPack = null;
   STATE.editorClip = null;
   STATE.editorPeaks = [];
@@ -494,15 +500,27 @@ function loadUserSettings() {
   applyTheme(STATE.settings.theme || 'light');
 }
 
+function onChatModelChange(val) {
+  const chosen = val || 'auto';
+  STATE.settings.model = chosen;
+  ['chatModelSelect', 'chatModelSelectInline'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el && Array.from(el.options).some((o) => o.value === chosen)) el.value = chosen;
+  });
+  saveUserSettings();
+}
+
 function saveUserSettings() {
   if (!STATE.user) return;
   const s = STATE.settings;
   const csp = document.getElementById('customSystemPrompt');
   const cm = document.getElementById('chatModelSelect');
+  const cmi = document.getElementById('chatModelSelectInline');
   const as = document.getElementById('autoSpeakToggle');
   const em = document.getElementById('emotionSelect');
   if (csp) s.customSystemPrompt = csp.value;
-  if (cm) s.model = cm.value;
+  if (cm && cm.value) s.model = cm.value;
+  else if (cmi && cmi.value) s.model = cmi.value;
   if (as) s.autoSpeak = as.checked;
   if (em) s.emotion = em.value;
   s.speed = parseFloat(document.getElementById('slSpeed').value);
@@ -533,7 +551,13 @@ function savePersonalKeys() {
 function applySettingsToUI() {
   const s = STATE.settings;
   document.getElementById('customSystemPrompt').value = s.customSystemPrompt || '';
-  document.getElementById('chatModelSelect').value = s.model || 'auto';
+  const desiredModel = s.model || 'auto';
+  ['chatModelSelect', 'chatModelSelectInline'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (Array.from(el.options).some((o) => o.value === desiredModel)) el.value = desiredModel;
+    else el.value = 'auto';
+  });
   document.getElementById('autoSpeakToggle').checked = !!s.autoSpeak;
   document.getElementById('emotionSelect').value = s.emotion || 'neutral';
   document.getElementById('slSpeed').value = s.speed;
@@ -696,8 +720,11 @@ function closeDrawers() {
  * SELECTORS (MODELS, PERSONAS, EMOTIONS, VOICES)
  * ============================================================ */
 function populateSelectors() {
-  const ms = document.getElementById('chatModelSelect');
-  ms.innerHTML = STATE.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  const modelsHtml = STATE.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  ['chatModelSelect', 'chatModelSelectInline'].forEach((id) => {
+    const ms = document.getElementById(id);
+    if (ms) ms.innerHTML = modelsHtml;
+  });
 
   const es = document.getElementById('emotionSelect');
   es.innerHTML = STATE.emotions.map((e) => `<option value="${esc(e.id)}">${esc(e.label)}</option>`).join('');
@@ -731,7 +758,8 @@ function setPersona(id) {
 
 function getActiveVoiceObj() {
   const found = STATE.voices.all.find((v) => v.provider === STATE.settings.voiceProvider && v.id === STATE.settings.voiceId);
-  return found || STATE.voices.neural[0] || STATE.voices.all[0] || { id: 'hi-IN-MadhurNeural', name: 'Madhur', provider: 'neural', gender: 'Male' };
+  const swara = STATE.voices.neural.find((v) => v.id === 'hi-IN-SwaraNeural');
+  return found || swara || STATE.voices.neural[0] || STATE.voices.all[0] || { id: 'hi-IN-SwaraNeural', name: 'Swara', provider: 'neural', gender: 'Female' };
 }
 function syncVoiceDropdowns() {
   const val = `${STATE.settings.voiceProvider}::${STATE.settings.voiceId}`;
@@ -855,6 +883,7 @@ function createNewChat() {
   STATE.activeChatId = null;
   STATE.pendingPhoto = null;
   STATE.pendingFile = null;
+  STATE.pendingVideo = null;
   renderAttachments();
   renderChatHistoryList();
   renderChatMessages();
@@ -942,10 +971,11 @@ function renderChatMessages() {
 
   box.innerHTML = chat.messages.map((m, idx) => {
     if (m.role === 'user') {
-      const attHtml = (m.photoPreview || m.fileName) ? `
+      const attHtml = (m.photoPreview || m.videoThumb || m.fileName) ? `
         <div class="msg-attach-preview">
           ${m.photoPreview ? `<img class="msg-attach-img" src="${m.photoPreview}" alt="attachment" />` : ''}
-          ${m.fileName ? `<span class="msg-file-chip">📎 ${esc(m.fileName)}</span>` : ''}
+          ${m.videoThumb ? `<img class="msg-attach-img" src="${m.videoThumb}" alt="video frame" />` : ''}
+          ${m.fileName ? `<span class="msg-file-chip">${m.isVideo ? '🎬' : '📎'} ${esc(m.fileName)}</span>` : ''}
         </div>` : '';
       return `
         <div class="msg-row user">
@@ -958,6 +988,9 @@ function renderChatMessages() {
     }
     const isSpeaking = STATE.speakingMsgIdx === idx;
     const isLoading = STATE.speakLoadingIdx === idx;
+    const modelBadge = m.model
+      ? `<span class="msg-model-badge" title="Answered by ${esc(m.provider ? m.provider + ' • ' : '')}${esc(m.model)}">${esc(formatShortModelName(m.model))}</span>`
+      : '';
     return `
       <div class="msg-row assistant">
         <div class="msg-bubble">${renderMarkdown(m.content)}</div>
@@ -966,6 +999,7 @@ function renderChatMessages() {
           <button class="msg-act-btn" onclick="copyChatMsg(${idx})">Copy</button>
           <button class="msg-act-btn" onclick="regenerateReply(${idx})">Regenerate</button>
           <button class="msg-act-btn" onclick="sendChatReplyToVoice(${idx})">Send to Voice</button>
+          ${modelBadge}
         </div>
       </div>`;
   }).join('');
@@ -974,6 +1008,18 @@ function renderChatMessages() {
     box.innerHTML += `<div class="msg-row assistant"><div class="typing-dots"><span></span><span></span><span></span></div></div>`;
   }
   box.scrollTop = box.scrollHeight;
+}
+
+function formatShortModelName(modelId) {
+  const m = String(modelId || '').trim();
+  if (!m) return '';
+  if (m.includes('llama-3.2-11b-vision')) return 'CF Llama 3.2 Vision';
+  if (m.includes('llama-3.3-70b-instruct-fp8-fast')) return 'CF Llama 3.3 70B';
+  if (m.includes('llama-3.1-8b-instruct')) return 'CF Llama 3.1 8B';
+  if (m.includes('llava')) return 'CF LLaVA Vision';
+  if (m.startsWith('gemini-')) return m;
+  if (m.includes('/')) return m.split('/').pop().replace(':free', ' (free)');
+  return m;
 }
 
 function useStarter(txt) {
@@ -999,13 +1045,18 @@ function handleSendOrStopChat() {
 async function sendChatMessage(overrideText = null) {
   const inp = document.getElementById('chatInput');
   const text = (overrideText !== null ? overrideText : inp.value).trim();
-  if (!text && !STATE.pendingPhoto && !STATE.pendingFile) return;
+  if (!text && !STATE.pendingPhoto && !STATE.pendingFile && !STATE.pendingVideo) return;
 
   let chat = getActiveChat();
   if (!chat) {
     chat = {
       id: `chat_${Date.now()}`,
-      title: (text || (STATE.pendingFile && STATE.pendingFile.name) || 'Photo chat').slice(0, 48),
+      title: (
+        text
+        || (STATE.pendingVideo && STATE.pendingVideo.name)
+        || (STATE.pendingFile && STATE.pendingFile.name)
+        || 'Photo chat'
+      ).slice(0, 48),
       messages: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1014,11 +1065,14 @@ async function sendChatMessage(overrideText = null) {
     STATE.activeChatId = chat.id;
   }
 
+  const pv = STATE.pendingVideo;
   const userMsg = {
     role: 'user',
-    content: text || 'Please analyze the attached file/photo.',
+    content: text || (pv ? 'Please analyze what is happening in this video.' : 'Please analyze the attached file/photo.'),
     photoPreview: STATE.pendingPhoto ? STATE.pendingPhoto.dataUrl : '',
-    fileName: STATE.pendingFile ? STATE.pendingFile.name : '',
+    videoThumb: pv && pv.frames && pv.frames[0] ? pv.frames[0].dataUrl : '',
+    isVideo: !!pv,
+    fileName: pv ? pv.name : (STATE.pendingFile ? STATE.pendingFile.name : ''),
     ts: Date.now(),
   };
   chat.messages.push(userMsg);
@@ -1027,8 +1081,10 @@ async function sendChatMessage(overrideText = null) {
 
   const imgB64 = STATE.pendingPhoto ? STATE.pendingPhoto.b64 : '';
   const imgMime = STATE.pendingPhoto ? STATE.pendingPhoto.mime : 'image/jpeg';
-  const fName = STATE.pendingFile ? STATE.pendingFile.name : '';
-  const fText = STATE.pendingFile ? STATE.pendingFile.text : '';
+  const videoFrames = pv && pv.frames ? pv.frames.map((fr) => ({ b64: fr.b64, mime: fr.mime || 'image/jpeg' })) : [];
+  const fName = pv ? pv.name : (STATE.pendingFile ? STATE.pendingFile.name : '');
+  const fMime = STATE.pendingFile ? (STATE.pendingFile.mime || '') : '';
+  const fText = pv ? pv.metaText : (STATE.pendingFile ? STATE.pendingFile.text : '');
 
   if (overrideText === null) {
     inp.value = '';
@@ -1037,10 +1093,11 @@ async function sendChatMessage(overrideText = null) {
   }
   STATE.pendingPhoto = null;
   STATE.pendingFile = null;
+  STATE.pendingVideo = null;
   renderAttachments();
   renderChatHistoryList();
 
-  await fetchChatReply(chat, { imgB64, imgMime, fName, fText });
+  await fetchChatReply(chat, { imgB64, imgMime, videoFrames, fName, fMime, fText });
 }
 
 async function fetchChatReply(chat, attach = {}) {
@@ -1054,6 +1111,10 @@ async function fetchChatReply(chat, attach = {}) {
 
   try {
     const payloadMsgs = chat.messages.slice(-16).map((m) => ({ role: m.role, content: m.content }));
+    const imagesList = [];
+    if (attach.imgB64) imagesList.push({ b64: attach.imgB64, mime: attach.imgMime || 'image/jpeg' });
+    const vFrames = Array.isArray(attach.videoFrames) ? attach.videoFrames : [];
+
     const r = await apiFetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1065,14 +1126,23 @@ async function fetchChatReply(chat, attach = {}) {
         custom_system_prompt: STATE.settings.customSystemPrompt || '',
         image_b64: attach.imgB64 || '',
         image_mime: attach.imgMime || 'image/jpeg',
+        images: imagesList,
+        video_frames: vFrames,
         file_name: attach.fName || '',
+        file_mime: attach.fMime || '',
         file_text: attach.fText || '',
       }),
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || 'Could not get a reply');
 
-    chat.messages.push({ role: 'assistant', content: d.reply, model: d.model, ts: Date.now() });
+    chat.messages.push({
+      role: 'assistant',
+      content: d.reply,
+      model: d.model,
+      provider: d.provider || '',
+      ts: Date.now(),
+    });
     chat.updatedAt = Date.now();
     await idbPut('chats', chat);
 
@@ -1114,16 +1184,54 @@ async function regenerateReply(idx) {
   const chat = getActiveChat();
   if (!chat || STATE.chatStreaming) return;
   stopSpeakingReply();
-  // Preserve attached image from the preceding user turn if present
+  // Preserve attached image or video keyframe from preceding user turn if present
   let attach = {};
   const prevUser = chat.messages[idx - 1];
-  if (prevUser && prevUser.role === 'user' && prevUser.photoPreview && prevUser.photoPreview.startsWith('data:')) {
-    const m = prevUser.photoPreview.match(/^data:([^;,]+);base64,(.*)$/);
-    if (m) attach = { imgMime: m[1], imgB64: m[2] };
+  if (prevUser && prevUser.role === 'user') {
+    if (prevUser.photoPreview && prevUser.photoPreview.startsWith('data:')) {
+      const m = prevUser.photoPreview.match(/^data:([^;,]+);base64,(.*)$/);
+      if (m) attach = { imgMime: m[1], imgB64: m[2] };
+    } else if (prevUser.videoThumb && prevUser.videoThumb.startsWith('data:')) {
+      const m = prevUser.videoThumb.match(/^data:([^;,]+);base64,(.*)$/);
+      if (m) attach = { videoFrames: [{ mime: m[1], b64: m[2] }], fName: prevUser.fileName || '' };
+    }
   }
   chat.messages = chat.messages.slice(0, idx);
   await idbPut('chats', chat);
   await fetchChatReply(chat, attach);
+}
+
+const LISTEN_MEM_CACHE_MAX = 40;
+
+function clearListenMemCache() {
+  if (!STATE.listenMemCache) return;
+  for (const entry of STATE.listenMemCache.values()) {
+    if (entry && entry.url) {
+      try { URL.revokeObjectURL(entry.url); } catch (_) {}
+    }
+  }
+  STATE.listenMemCache.clear();
+}
+
+function _rememberListenInMem(cacheKey, blob) {
+  if (!blob) return null;
+  if (STATE.listenMemCache.has(cacheKey)) {
+    const existing = STATE.listenMemCache.get(cacheKey);
+    STATE.listenMemCache.delete(cacheKey);
+    STATE.listenMemCache.set(cacheKey, existing);
+    return existing.url;
+  }
+  const url = URL.createObjectURL(blob);
+  STATE.listenMemCache.set(cacheKey, { blob, url, createdAt: Date.now() });
+  while (STATE.listenMemCache.size > LISTEN_MEM_CACHE_MAX) {
+    const oldestKey = STATE.listenMemCache.keys().next().value;
+    const oldest = STATE.listenMemCache.get(oldestKey);
+    STATE.listenMemCache.delete(oldestKey);
+    if (oldest && oldest.url) {
+      try { URL.revokeObjectURL(oldest.url); } catch (_) {}
+    }
+  }
+  return url;
 }
 
 function stopSpeakingReply(rerender = true) {
@@ -1135,10 +1243,8 @@ function stopSpeakingReply(rerender = true) {
     try { STATE.speakAudio.pause(); } catch (_) {}
     STATE.speakAudio = null;
   }
-  if (STATE.speakBlobUrl) {
-    revokeUrl(STATE.speakBlobUrl);
-    STATE.speakBlobUrl = null;
-  }
+  // Do NOT revoke URLs held inside STATE.listenMemCache — reused on instant replay
+  STATE.speakBlobUrl = null;
   if (window.speechSynthesis) {
     try { window.speechSynthesis.cancel(); } catch (_) {}
   }
@@ -1198,42 +1304,22 @@ async function toggleListenReply(idx) {
   STATE.speakLoadingIdx = idx;
   renderChatMessages();
 
-  // Prefer active studio Neural voice via /api/tts/chunk for crisp Hindi/Hinglish/English;
-  // seamlessly fall back to instant browser speechSynthesis if server TTS errors or is unavailable.
+  // Match the voice selected in the Voices tab; default to natural female Hindi hi-IN-SwaraNeural
   const activeV = getActiveVoiceObj();
-  const hasHindi = /[\u0900-\u097F]/.test(clean);
-  const useVoice = activeV && activeV.provider === 'neural'
+  const useVoice = (activeV && activeV.provider === 'neural' && activeV.id)
     ? activeV
-    : { provider: 'neural', id: hasHindi ? 'hi-IN-MadhurNeural' : 'en-IN-NeerjaExpressiveNeural' };
+    : { provider: 'neural', id: 'hi-IN-SwaraNeural' };
+  const emotion = STATE.settings.emotion || 'neutral';
+  const cacheKey = `${useVoice.provider}::${useVoice.id}::${emotion}::${hashText(clean)}`;
 
-  const ac = new AbortController();
-  STATE.speakAbort = ac;
-  const timeoutId = setTimeout(() => ac.abort(), 9000);
-
-  try {
-    const r = await apiFetch('/api/tts/chunk', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: ac.signal,
-      body: JSON.stringify({
-        text: clean,
-        voice_id: useVoice.id,
-        provider: useVoice.provider,
-        emotion: STATE.settings.emotion || 'neutral',
-      }),
-    });
-    clearTimeout(timeoutId);
-    if (!r.ok) throw new Error('TTS unavailable');
-    const blob = await r.blob();
-    if (STATE.speakAbort !== ac) return; // cancelled or switched
-    const url = trackUrl(blob);
+  const playCachedUrl = (url, acCheck = null) => {
+    if (acCheck && STATE.speakAbort !== acCheck) return;
     STATE.speakBlobUrl = url;
     const audio = new Audio(url);
     STATE.speakAudio = audio;
     STATE.speakLoadingIdx = null;
     STATE.speakingMsgIdx = idx;
     renderChatMessages();
-
     audio.onended = () => { if (STATE.speakAudio === audio) stopSpeakingReply(); };
     audio.onerror = () => {
       if (STATE.speakAudio === audio) {
@@ -1244,7 +1330,42 @@ async function toggleListenReply(idx) {
         });
       }
     };
-    await audio.play();
+    return audio.play();
+  };
+
+  // 1. Instant per-message cache replay (0 API calls)
+  const memHit = STATE.listenMemCache.get(cacheKey);
+  if (memHit && memHit.url) {
+    try {
+      await playCachedUrl(_rememberListenInMem(cacheKey, memHit.blob));
+      return;
+    } catch (_) {
+      // fall through to browser synthesis if blocked
+    }
+  }
+
+  const ac = new AbortController();
+  STATE.speakAbort = ac;
+  const timeoutId = setTimeout(() => ac.abort(), 12000);
+
+  try {
+    const r = await apiFetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: ac.signal,
+      body: JSON.stringify({
+        text: clean,
+        voice_id: useVoice.id,
+        provider: useVoice.provider,
+        emotion,
+      }),
+    });
+    clearTimeout(timeoutId);
+    if (!r.ok) throw new Error('TTS unavailable');
+    const blob = await r.blob();
+    if (STATE.speakAbort !== ac) return; // cancelled or switched
+    const url = _rememberListenInMem(cacheKey, blob);
+    await playCachedUrl(url, ac);
   } catch (e) {
     clearTimeout(timeoutId);
     if (STATE.speakAbort !== ac) return; // user explicitly pressed Stop
@@ -1269,11 +1390,15 @@ function sendChatReplyToVoice(idx) {
   toast('Loaded reply into Voices');
 }
 
-/* ---- MULTIMODAL PHOTO & FILE UPLOADS ---- */
+/* ---- MULTIMODAL PHOTO, DOCUMENT/CODE & VIDEO UPLOADS ---- */
 function handlePhotoSelected(inp) {
   const file = inp.files && inp.files[0];
   inp.value = '';
   if (!file) return;
+  _loadImageFileAsPending(file);
+}
+
+function _loadImageFileAsPending(file) {
   const reader = new FileReader();
   reader.onload = () => {
     const img = new Image();
@@ -1306,22 +1431,139 @@ function handlePhotoSelected(inp) {
   reader.readAsDataURL(file);
 }
 
-async function handleFileSelected(inp) {
+function _extractVideoFramesInBrowser(file, maxFrames = 4) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const vid = document.createElement('video');
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'metadata';
+    const cleanup = () => { try { URL.revokeObjectURL(url); } catch (_) {} };
+    const timer = setTimeout(() => { cleanup(); reject(new Error('Browser video probe timed out')); }, 12000);
+
+    vid.onerror = () => { clearTimeout(timer); cleanup(); reject(new Error('Browser could not decode video')); };
+    vid.onloadedmetadata = async () => {
+      try {
+        const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 2.0;
+        const w0 = vid.videoWidth || 640;
+        const h0 = vid.videoHeight || 360;
+        const maxW = 768;
+        const scale = w0 > maxW ? (maxW / w0) : 1;
+        const w = Math.max(2, Math.round(w0 * scale));
+        const h = Math.max(2, Math.round(h0 * scale));
+        const c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        const ctx = c.getContext('2d');
+
+        const n = dur <= 1.2 ? 1 : Math.min(maxFrames, 4);
+        const times = dur <= 1.2
+          ? [0]
+          : Array.from({ length: n }, (_, i) => Number(((dur * (i + 0.5)) / n).toFixed(2)));
+        const frames = [];
+
+        for (const ts of times) {
+          await new Promise((resSeek) => {
+            const onSeeked = () => { vid.removeEventListener('seeked', onSeeked); resSeek(); };
+            vid.addEventListener('seeked', onSeeked);
+            vid.currentTime = Math.min(ts, Math.max(0, dur - 0.05));
+          });
+          ctx.drawImage(vid, 0, 0, w, h);
+          const dataUrl = c.toDataURL('image/jpeg', 0.72);
+          const b64 = dataUrl.split(',')[1];
+          if (b64) frames.push({ dataUrl, b64, mime: 'image/jpeg', timestamp_sec: ts });
+        }
+        clearTimeout(timer);
+        cleanup();
+        if (!frames.length) return reject(new Error('No frames extracted'));
+        resolve({
+          name: file.name,
+          frames,
+          durationSec: Number(dur.toFixed(2)),
+          resolution: `${w0}x${h0}`,
+          metaText: `Video file: ${file.name} | Duration: ${dur.toFixed(2)}s | Resolution: ${w0}x${h0} | Extracted ${frames.length} key frames (${times.map((t) => t + 's').join(', ')}).`,
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        cleanup();
+        reject(e);
+      }
+    };
+    vid.src = url;
+  });
+}
+
+async function handleVideoSelected(inp) {
   const file = inp.files && inp.files[0];
   inp.value = '';
   if (!file) return;
+  await _loadVideoFileAsPending(file);
+}
+
+async function _loadVideoFileAsPending(file) {
+  if (file.size > 25 * 1024 * 1024) {
+    toast('Video too large (max 25 MB). Please trim or compress it first.', 'error');
+    return;
+  }
+  toast('Extracting video keyframes...');
   try {
-    if (file.name.toLowerCase().endsWith('.pdf')) {
-      toast('Reading PDF...');
+    // Try instant server-side ffmpeg first? Prefer client-side canvas for 0 upload latency,
+    // fall back to server ffmpeg (/api/file/extract) if the browser cannot decode the codec!
+    let info = null;
+    try {
+      info = await _extractVideoFramesInBrowser(file, 4);
+    } catch (_) {
       const fd = new FormData();
       fd.append('file', file);
       const r = await apiFetch('/api/file/extract', { method: 'POST', body: fd });
       const d = await r.json();
-      if (!r.ok) throw new Error(d.detail || 'Could not read PDF');
-      STATE.pendingFile = { name: d.file_name, text: d.text, chars: d.chars };
+      if (!r.ok) throw new Error(d.detail || 'Could not extract video frames');
+      info = {
+        name: d.file_name || file.name,
+        frames: (d.frames || []).map((fr) => ({
+          dataUrl: fr.dataUrl || `data:${fr.mime || 'image/jpeg'};base64,${fr.b64}`,
+          b64: fr.b64,
+          mime: fr.mime || 'image/jpeg',
+          timestamp_sec: fr.timestamp_sec || 0,
+        })),
+        durationSec: (d.meta && d.meta.duration_sec) || 0,
+        resolution: (d.meta && d.meta.resolution) || '',
+        metaText: d.text || `Video file: ${file.name}`,
+      };
+    }
+    if (!info || !info.frames || !info.frames.length) throw new Error('Could not extract frames from video');
+    STATE.pendingVideo = info;
+    renderAttachments();
+    toast(`Video ready (${info.frames.length} keyframes • ${info.durationSec}s)`);
+  } catch (e) {
+    toast(e.message || 'Could not process video', 'error');
+  }
+}
+
+async function handleFileSelected(inp) {
+  const file = inp.files && inp.files[0];
+  inp.value = '';
+  if (!file) return;
+  const low = file.name.toLowerCase();
+  if ((file.type && file.type.startsWith('image/')) || /\.(jpe?g|png|webp)$/i.test(low)) {
+    _loadImageFileAsPending(file);
+    return;
+  }
+  if ((file.type && file.type.startsWith('video/')) || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(low)) {
+    await _loadVideoFileAsPending(file);
+    return;
+  }
+  try {
+    if (low.endsWith('.pdf') || low.endsWith('.docx')) {
+      toast(`Reading ${low.endsWith('.pdf') ? 'PDF' : 'DOCX'}...`);
+      const fd = new FormData();
+      fd.append('file', file);
+      const r = await apiFetch('/api/file/extract', { method: 'POST', body: fd });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || 'Could not read document');
+      STATE.pendingFile = { name: d.file_name, text: d.text, chars: d.chars, mime: file.type || '' };
     } else {
       const text = await file.text();
-      STATE.pendingFile = { name: file.name, text: text.slice(0, 35000), chars: text.length };
+      STATE.pendingFile = { name: file.name, text: text.slice(0, 35000), chars: text.length, mime: file.type || 'text/plain' };
     }
     renderAttachments();
     toast(`Attached ${file.name}`);
@@ -1335,6 +1577,10 @@ function renderAttachments() {
   const chips = [];
   if (STATE.pendingPhoto) {
     chips.push(`<span class="att-chip"><img src="${STATE.pendingPhoto.dataUrl}" alt="" /><span>${esc(STATE.pendingPhoto.name)}</span><button class="att-remove" onclick="STATE.pendingPhoto=null;renderAttachments()">×</button></span>`);
+  }
+  if (STATE.pendingVideo) {
+    const thumb = STATE.pendingVideo.frames && STATE.pendingVideo.frames[0] ? STATE.pendingVideo.frames[0].dataUrl : '';
+    chips.push(`<span class="att-chip">${thumb ? `<img src="${thumb}" alt="" />` : '🎬 '}<span>${esc(STATE.pendingVideo.name)} (${STATE.pendingVideo.frames.length} frames)</span><button class="att-remove" onclick="STATE.pendingVideo=null;renderAttachments()">×</button></span>`);
   }
   if (STATE.pendingFile) {
     chips.push(`<span class="att-chip">📎 <span>${esc(STATE.pendingFile.name)}</span><button class="att-remove" onclick="STATE.pendingFile=null;renderAttachments()">×</button></span>`);
@@ -2331,11 +2577,13 @@ async function refreshSettingsStatus() {
     const r = await apiFetch('/api/settings/status');
     const d = await r.json();
     const k = d.keys || {};
+    const pc = d.preview_cache || {};
     el.innerHTML = `
       Gemini: <strong>${k.gemini_healthy || 0}/${k.gemini_total || 0}</strong> •
       Cloudflare: <strong>${k.cloudflare_healthy || 0}/${k.cloudflare_total || 0}</strong> •
       OpenRouter: <strong>${k.openrouter_healthy || 0}/${k.openrouter_total || 0}</strong><br/>
       Audio engine: <strong>${d.has_ffmpeg ? 'Ready (ffmpeg active)' : 'Limited'}</strong> •
+      Preview cache: <strong>${pc.files || 0} clips (${pc.size_kb || 0} KB)</strong> •
       Memory: <strong>${d.ram_used_mb} / ${d.ram_total_mb} MB</strong>
     `;
   } catch (_) {

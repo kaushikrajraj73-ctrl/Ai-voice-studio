@@ -17,6 +17,8 @@ import logging
 import tempfile
 import threading
 import subprocess
+import zipfile
+import xml.etree.ElementTree as ET
 from typing import Optional, List, Dict, Any, Tuple
 
 import psutil
@@ -114,9 +116,11 @@ GEMINI_VOICES_META = [
     ("Sulafat", "Warm / Storyteller", "Female"),
 ]
 
+DEFAULT_NEURAL_VOICE = "hi-IN-SwaraNeural"
+
 FALLBACK_NEURAL_VOICES = [
-    ("hi-IN-MadhurNeural", "hi-IN", "Male"),
     ("hi-IN-SwaraNeural", "hi-IN", "Female"),
+    ("hi-IN-MadhurNeural", "hi-IN", "Male"),
     ("en-US-AndrewMultilingualNeural", "en-US", "Male"),
     ("en-US-AvaMultilingualNeural", "en-US", "Female"),
     ("en-US-BrianMultilingualNeural", "en-US", "Male"),
@@ -241,23 +245,18 @@ PERSONAS: List[Dict[str, str]] = [
 PERSONAS_MAP = {p["id"]: p for p in PERSONAS}
 
 CHAT_MODELS = [
-    {"id": "auto", "label": "Auto (Gemini → Cloudflare → OpenRouter)", "provider": "auto"},
+    {"id": "auto", "label": "Auto (Smart Best)", "provider": "auto"},
     {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "gemini"},
-    {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite", "provider": "gemini"},
-    {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash", "provider": "gemini"},
-    {"id": "@cf/meta/llama-3.1-8b-instruct", "label": "Cloudflare Llama 3.1 8B (Fast Free)", "provider": "cloudflare"},
-    {"id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "label": "Cloudflare Llama 3.3 70B Fast", "provider": "cloudflare"},
-    {"id": "openrouter/free", "label": "OpenRouter Auto Free", "provider": "openrouter"},
-    {"id": "meta-llama/llama-3.3-70b-instruct:free", "label": "Llama 3.3 70B (Free)", "provider": "openrouter"},
-    {"id": "google/gemma-3-27b-it:free", "label": "Gemma 3 27B (Free)", "provider": "openrouter"},
-    {"id": "deepseek/deepseek-chat-v3-0324:free", "label": "DeepSeek V3 (Free)", "provider": "openrouter"},
+    {"id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "label": "Cloudflare Llama 3.3 (70B)", "provider": "cloudflare"},
+    {"id": "@cf/meta/llama-3.2-11b-vision-instruct", "label": "Cloudflare Vision (Llama 3.2 11B)", "provider": "cloudflare"},
+    {"id": "openrouter/free", "label": "OpenRouter Auto (Free)", "provider": "openrouter"},
 ]
 
 GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
 GEMINI_VISION_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
 CLOUDFLARE_TEXT_FALLBACKS = [
-    "@cf/meta/llama-3.1-8b-instruct",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "@cf/meta/llama-3.1-8b-instruct",
 ]
 CLOUDFLARE_VISION_FALLBACKS = [
     "@cf/meta/llama-3.2-11b-vision-instruct",
@@ -498,15 +497,29 @@ class KeyPoolManager:
         self._cooldown_cache: Dict[str, float] = {}
         self.load_from_env()
 
+    @staticmethod
+    def _discover_env_vars(prefix: str, extra_names: Tuple[str, ...] = ()) -> List[str]:
+        """Discover base, plural, and ALL numerically suffixed env vars (prefix, prefix_1, ..., prefix_N) sorted numerically."""
+        pat = re.compile(rf"^{re.escape(prefix)}(?:_(\d+))?$")
+        matched: List[Tuple[int, str]] = []
+        for name in os.environ.keys():
+            m = pat.match(name)
+            if m:
+                num = int(m.group(1)) if m.group(1) else 0
+                matched.append((num, name))
+        matched.sort(key=lambda x: (x[0], x[1]))
+        out = [n for _, n in matched]
+        # Include any additional GEMINI_API_KEY* / OPENROUTER_API_KEY* aliases (e.g. _BACKUP, _ALT, plural)
+        for name in sorted(os.environ.keys()):
+            if name in out:
+                continue
+            if name in extra_names or (name.startswith(prefix) and name not in out):
+                out.append(name)
+        return out
+
     def load_from_env(self):
-        gem_vars = [
-            "GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2",
-            "GEMINI_API_KEY_3", "GEMINI_API_KEY_4", "GEMINI_API_KEYS", "GOOGLE_API_KEY",
-        ]
-        or_vars = [
-            "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2",
-            "OPENROUTER_API_KEY_3", "OPENROUTER_API_KEYS",
-        ]
+        gem_vars = self._discover_env_vars("GEMINI_API_KEY", extra_names=("GEMINI_API_KEYS", "GOOGLE_API_KEY"))
+        or_vars = self._discover_env_vars("OPENROUTER_API_KEY", extra_names=("OPENROUTER_API_KEYS",))
         with self._lock:
             self.gemini = self._collect(gem_vars, "Gemini Key")
             self.openrouter = self._collect(or_vars, "OpenRouter Key")
@@ -516,6 +529,10 @@ class KeyPoolManager:
                     self._idx[prov] = 0
                 else:
                     self._idx[prov] = self._idx.get(prov, 0) % len(pool)
+        log.info(
+            "[KeyPool] loaded Gemini=%d Cloudflare=%d OpenRouter=%d",
+            len(self.gemini), len(self.cloudflare), len(self.openrouter),
+        )
 
     def _collect(self, names: List[str], friendly_prefix: str) -> List[KeyEntry]:
         out, seen = [], set()
@@ -533,7 +550,7 @@ class KeyPoolManager:
         return out
 
     def _collect_cloudflare(self) -> List[KeyEntry]:
-        """Collect multiple Cloudflare Workers AI accounts/keys from env vars."""
+        """Dynamically collect ALL Cloudflare Workers AI accounts/keys from env vars (no numeric cap)."""
         out: List[KeyEntry] = []
         seen: set = set()
 
@@ -584,13 +601,37 @@ class KeyPoolManager:
                 for acc, tok in zip(accs_list, keys_list):
                     _add(acc, tok)
 
-        # 3. Single + numbered pairs: CLOUDFLARE_ACCOUNT_ID(_N) + CLOUDFLARE_API_TOKEN(_N) / CLOUDFLARE_API_KEY(_N)
-        for suffix in ("", "_1", "_2", "_3", "_4", "_5"):
+        # 3. Dynamic scan of ALL numbered pairs: CLOUDFLARE_ACCOUNT_ID(_N) + CLOUDFLARE_API_TOKEN(_N) / CLOUDFLARE_API_KEY(_N)
+        acc_pat = re.compile(r"^CLOUDFLARE_ACCOUNT_ID(?:_(\d+))?$")
+        suffix_nums: List[Tuple[int, str]] = []
+        seen_suffixes = set()
+        for env_name in os.environ.keys():
+            m = acc_pat.match(env_name)
+            if m:
+                num = int(m.group(1)) if m.group(1) else 0
+                suffix = f"_{m.group(1)}" if m.group(1) else ""
+                if suffix not in seen_suffixes:
+                    seen_suffixes.add(suffix)
+                    suffix_nums.append((num, suffix))
+        suffix_nums.sort(key=lambda x: x[0])
+
+        for num, suffix in suffix_nums:
             acc = os.environ.get(f"CLOUDFLARE_ACCOUNT_ID{suffix}", "").strip()
             tok = (
                 os.environ.get(f"CLOUDFLARE_API_TOKEN{suffix}", "").strip()
                 or os.environ.get(f"CLOUDFLARE_API_KEY{suffix}", "").strip()
             )
+            # Also allow pairing base CLOUDFLARE_ACCOUNT_ID with CLOUDFLARE_API_TOKEN_1 (or vice-versa)
+            if not tok and num == 0:
+                tok = (
+                    os.environ.get("CLOUDFLARE_API_TOKEN_1", "").strip()
+                    or os.environ.get("CLOUDFLARE_API_KEY_1", "").strip()
+                )
+            elif not tok and num == 1:
+                tok = (
+                    os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+                    or os.environ.get("CLOUDFLARE_API_KEY", "").strip()
+                )
             if acc and tok:
                 _add(acc, tok)
 
@@ -1145,10 +1186,39 @@ def _build_full_system_prompt(role_prompt: str = "", extra_prompt: str = "") -> 
     return "\n\n".join(parts)
 
 
+def _merge_vision_images(
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
+    images: Optional[List[Tuple[str, str]]] = None,
+    max_items: int = 4,
+) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    seen = set()
+    candidates: List[Tuple[str, str]] = []
+    if image_b64:
+        candidates.append((image_b64, image_mime or "image/jpeg"))
+    for item in images or []:
+        if isinstance(item, (tuple, list)) and len(item) >= 1:
+            candidates.append((str(item[0] or ""), str(item[1] or "image/jpeg") if len(item) >= 2 else "image/jpeg"))
+    for raw, mime in candidates:
+        b64, mm = _normalize_image_input(raw, mime)
+        if not b64:
+            continue
+        sig = hashlib.sha256(b64[:2048].encode("ascii", errors="ignore")).hexdigest()[:16] + f":{len(b64)}"
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append((b64, mm))
+        if len(out) >= max_items:
+            break
+    return out
+
+
 def _normalize_gemini_contents(
     messages: List[Dict[str, str]],
     image_b64: str = "",
     image_mime: str = "image/jpeg",
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     contents: List[Dict[str, Any]] = []
     for m in messages:
@@ -1162,15 +1232,17 @@ def _normalize_gemini_contents(
             contents.append({"role": role, "parts": [{"text": text}]})
     if not contents or contents[0]["role"] != "user":
         contents.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
-    if image_b64:
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
+    if merged_imgs:
         for c in reversed(contents):
             if c["role"] == "user":
-                c["parts"].append({
-                    "inlineData": {
-                        "mimeType": image_mime or "image/jpeg",
-                        "data": image_b64,
-                    }
-                })
+                for b64, mm in merged_imgs:
+                    c["parts"].append({
+                        "inlineData": {
+                            "mimeType": mm or "image/jpeg",
+                            "data": b64,
+                        }
+                    })
                 break
     return contents
 
@@ -1181,6 +1253,7 @@ def _openai_style_messages(
     with_sys: bool = True,
     image_b64: str = "",
     image_mime: str = "image/jpeg",
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if with_sys and system_prompt.strip():
@@ -1200,12 +1273,13 @@ def _openai_style_messages(
             if item["role"] == "user":
                 item["content"] = f"Instructions:\n{system_prompt.strip()}\n\n{item['content']}"
                 break
-    if image_b64 and last_user_idx >= 0:
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
+    if merged_imgs and last_user_idx >= 0:
         txt = out[last_user_idx]["content"]
-        out[last_user_idx]["content"] = [
-            {"type": "text", "text": txt},
-            {"type": "image_url", "image_url": {"url": f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"}},
-        ]
+        parts: List[Dict[str, Any]] = [{"type": "text", "text": txt}]
+        for b64, mm in merged_imgs:
+            parts.append({"type": "image_url", "image_url": {"url": f"data:{mm or 'image/jpeg'};base64,{b64}"}})
+        out[last_user_idx]["content"] = parts
     return out
 
 
@@ -1219,19 +1293,21 @@ def call_gemini_text(
     temperature: float = 0.75,
     max_tokens: int = 2048,
     json_mode: bool = False,
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={api_key}"
     gen_cfg: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
     if json_mode:
         gen_cfg["responseMimeType"] = "application/json"
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
     payload: Dict[str, Any] = {
-        "contents": _normalize_gemini_contents(messages, image_b64=image_b64, image_mime=image_mime),
+        "contents": _normalize_gemini_contents(messages, images=merged_imgs),
         "generationConfig": gen_cfg,
     }
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
-    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    req_timeout = VISION_REQ_TIMEOUT_SEC if merged_imgs else AI_REQ_TIMEOUT_SEC
     r = requests.post(url, json=payload, timeout=req_timeout)
     data = _safe_json(r)
     if r.status_code != 200:
@@ -1261,27 +1337,38 @@ def call_cloudflare_text(
     image_mime: str = "image/jpeg",
     temperature: float = 0.75,
     max_tokens: int = 2048,
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[str, str]:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_token}",
         "Content-Type": "application/json",
     }
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
     payload = {
         "model": model_id,
         "messages": _openai_style_messages(
             messages,
             system_prompt=system_prompt,
             with_sys=True,
-            image_b64=image_b64,
-            image_mime=image_mime,
+            images=merged_imgs,
         ),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    req_timeout = VISION_REQ_TIMEOUT_SEC if merged_imgs else AI_REQ_TIMEOUT_SEC
     r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
     data = _safe_json(r)
+    # Cloudflare Llama 3.2 11B Vision may reject >1 image in a single turn with 400; retry with primary frame.
+    if r.status_code == 400 and len(merged_imgs) > 1:
+        payload["messages"] = _openai_style_messages(
+            messages,
+            system_prompt=system_prompt,
+            with_sys=True,
+            images=merged_imgs[:1],
+        )
+        r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
+        data = _safe_json(r)
     if r.status_code != 200:
         errs = data.get("errors") or []
         msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or data.get("error", {}).get("message") or (r.text or "")[:200]
@@ -1309,6 +1396,7 @@ def call_openrouter_text(
     image_mime: str = "image/jpeg",
     temperature: float = 0.75,
     max_tokens: int = 2048,
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[str, str]:
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
@@ -1317,19 +1405,20 @@ def call_openrouter_text(
         "HTTP-Referer": "https://ai-voice-studio.onrender.com",
         "X-Title": APP_NAME,
     }
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
     payload = {
         "model": model_id,
-        "messages": _openai_style_messages(messages, system_prompt=system_prompt, with_sys=True, image_b64=image_b64, image_mime=image_mime),
+        "messages": _openai_style_messages(messages, system_prompt=system_prompt, with_sys=True, images=merged_imgs),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    req_timeout = VISION_REQ_TIMEOUT_SEC if merged_imgs else AI_REQ_TIMEOUT_SEC
     r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
     data = _safe_json(r)
     if r.status_code == 400 and system_prompt.strip():
         et = (data.get("error", {}).get("message") or r.text or "").lower()
         if "system" in et or "developer" in et:
-            payload["messages"] = _openai_style_messages(messages, system_prompt=system_prompt, with_sys=False, image_b64=image_b64, image_mime=image_mime)
+            payload["messages"] = _openai_style_messages(messages, system_prompt=system_prompt, with_sys=False, images=merged_imgs)
             r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
             data = _safe_json(r)
 
@@ -1372,38 +1461,45 @@ def route_ai_text(
     temperature: float = 0.75,
     max_tokens: int = 2048,
     json_mode: bool = False,
+    images: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
-    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI -> OpenRouter (vision-aware)."""
+    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI (all accounts) -> OpenRouter (vision-aware)."""
     sel = (selected_model or "auto").strip()
     ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
-    img_b64, img_mime = _normalize_image_input(image_b64, image_mime)
-    has_image = bool(img_b64)
+    merged_imgs = _merge_vision_images(image_b64, image_mime, images)
+    img_b64, img_mime = merged_imgs[0] if merged_imgs else ("", image_mime or "image/jpeg")
+    has_image = bool(merged_imgs)
 
     # Always guarantee creator attribution rule is present on ALL providers
     full_sys = system_prompt.strip()
     if CREATOR_PROMPT_RULE not in full_sys:
         full_sys = _build_full_system_prompt(full_sys)
     if has_image:
+        noun = "video keyframe images" if len(merged_imgs) > 1 else "image"
         full_sys += (
-            "\n\nThe user has attached an image to this message. Carefully inspect the image and "
-            "accurately describe or answer questions about what is actually visible in it. "
-            "Do NOT claim you cannot see uploaded images."
+            f"\n\nThe user has attached {len(merged_imgs)} {noun} to this message. Carefully inspect "
+            "what is actually visible and accurately describe or answer the user's question. "
+            "Do NOT claim you cannot see uploaded photos, files, or video frames."
         )
-        log.info("[AI:Vision] routing image mime=%s b64_bytes=%d", img_mime, len(img_b64))
+        log.info("[AI:Vision] routing count=%d first_mime=%s first_b64_bytes=%d sel=%s", len(merged_imgs), img_mime, len(img_b64), sel)
 
     if has_image:
-        # Always prioritize vision-capable models when an image is attached
-        if sel != "auto" and "/" in sel and ("vision" in sel.lower() or "vl" in sel.lower() or "gemma-3" in sel.lower()):
-            order = ["openrouter", "gemini", "cloudflare"]
-            or_models = [sel] + [m for m in OPENROUTER_VISION_FALLBACKS if m != sel][:2]
-        elif sel != "auto" and sel.startswith("@cf/") and ("vision" in sel.lower() or "llava" in sel.lower()):
+        # Always route images & video frames to vision-capable models!
+        # Priority: Gemini 2.5 Flash -> Cloudflare Llama 3.2 11B Vision (all accounts) -> OpenRouter Vision
+        # (Honor user's explicit vision choice first.)
+        if sel != "auto" and sel.startswith("@cf/") and ("vision" in sel.lower() or "llava" in sel.lower()):
             order = ["cloudflare", "gemini", "openrouter"]
-            or_models = OPENROUTER_VISION_FALLBACKS[:2]
+            cf_models = [sel] + [m for m in CLOUDFLARE_VISION_FALLBACKS if m != sel][:1]
+            or_models = OPENROUTER_VISION_FALLBACKS[:3]
+        elif sel != "auto" and "/" in sel and ("vision" in sel.lower() or "vl" in sel.lower() or "gemma-3" in sel.lower()):
+            order = ["openrouter", "gemini", "cloudflare"]
+            cf_models = CLOUDFLARE_VISION_FALLBACKS[:2]
+            or_models = [sel] + [m for m in OPENROUTER_VISION_FALLBACKS if m != sel][:2]
         else:
-            order = ["gemini", "openrouter", "cloudflare"]
+            order = ["gemini", "cloudflare", "openrouter"]
+            cf_models = CLOUDFLARE_VISION_FALLBACKS[:2]
             or_models = OPENROUTER_VISION_FALLBACKS[:3]
         gem_models = GEMINI_VISION_FALLBACKS[:2]
-        cf_models = CLOUDFLARE_VISION_FALLBACKS[:2]
     elif sel != "auto" and sel.startswith("gemini-"):
         order = ["gemini", "cloudflare", "openrouter"]
         gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:1]
@@ -1447,6 +1543,7 @@ def route_ai_text(
                             entry.key, mod, messages, system_prompt=full_sys,
                             image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens, json_mode=json_mode,
+                            images=merged_imgs,
                         )
                         actual_model = mod
                     elif prov == "cloudflare":
@@ -1454,12 +1551,14 @@ def route_ai_text(
                             entry.extra, entry.key, mod, messages, system_prompt=full_sys,
                             image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens,
+                            images=merged_imgs,
                         )
                     else:
                         text, actual_model = call_openrouter_text(
                             entry.key, mod, messages, system_prompt=full_sys,
                             image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens,
+                            images=merged_imgs,
                         )
                     KEY_POOL.mark_entry_success(prov, entry)
                     log.info("[AI] %s (%s)%s ok in %.2fs", prov, actual_model, " [vision]" if has_image else "", time.time() - t0)
@@ -1755,8 +1854,12 @@ class ChatReq(BaseModel):
     custom_system_prompt: str = ""
     image_b64: str = ""
     image_mime: str = "image/jpeg"
+    images: List[Dict[str, str]] = []
+    video_frames: List[Dict[str, str]] = []
     file_name: str = ""
+    file_mime: str = ""
     file_text: str = ""
+    file_b64: str = ""
 
 
 class ScriptPackReq(BaseModel):
@@ -1771,12 +1874,12 @@ class ScriptPackReq(BaseModel):
 class TtsPlanReq(BaseModel):
     text: str
     provider: str = "neural"
-    voice_id: str = ""
+    voice_id: str = DEFAULT_NEURAL_VOICE
 
 
 class TtsChunkReq(BaseModel):
     text: str
-    voice_id: str
+    voice_id: str = DEFAULT_NEURAL_VOICE
     provider: str = "neural"
     emotion: str = "neutral"
     tts_model: str = "gemini-2.5-flash-preview-tts"
@@ -1785,7 +1888,7 @@ class TtsChunkReq(BaseModel):
 
 
 class PreviewReq(BaseModel):
-    voice_id: str
+    voice_id: str = DEFAULT_NEURAL_VOICE
     provider: str = "neural"
     emotion: str = "neutral"
     text: str = ""
@@ -1954,7 +2057,112 @@ def api_reset_cooldowns(
     return {"ok": True, "keys": KEY_POOL.snapshot()}
 
 
-# ---- MULTIMODAL FILE TEXT EXTRACTION ----
+# ---- MULTIMODAL FILE & VIDEO EXTRACTION ----
+VIDEO_EXTS = (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v")
+
+
+def _extract_pdf_text(raw: bytes) -> str:
+    if not HAS_PYPDF:
+        raise ValueError("PDF reader is not available on server.")
+    reader = PdfReader(io.BytesIO(raw))
+    pages = [(p.extract_text() or "").strip() for p in reader.pages[:40]]
+    return "\n\n".join([t for t in pages if t]).strip()
+
+
+def _extract_docx_text(raw: bytes) -> str:
+    """Extract clean text from .docx using stdlib zipfile + XML (0 extra RAM/deps)."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        parts = []
+        target_names = [n for n in zf.namelist() if n == "word/document.xml" or n.startswith("word/header") or n.startswith("word/footer")]
+        if not target_names:
+            return ""
+        # Read document.xml first, then headers/footers if any
+        target_names.sort(key=lambda x: (0 if x == "word/document.xml" else 1, x))
+        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+        for name in target_names:
+            if not name.endswith(".xml"):
+                continue
+            try:
+                root = ET.fromstring(zf.read(name))
+            except Exception:
+                continue
+            for p in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
+                texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
+                line = "".join(texts).strip()
+                if line:
+                    parts.append(line)
+        return "\n".join(parts).strip()
+
+
+def _extract_document_text(fname: str, raw: bytes) -> str:
+    low = (fname or "").lower()
+    if low.endswith(".pdf"):
+        return _extract_pdf_text(raw)
+    if low.endswith(".docx"):
+        return _extract_docx_text(raw)
+    try:
+        return raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="ignore").strip()
+
+
+def _extract_video_frames_ffmpeg(video_bytes: bytes, ext: str = ".mp4", max_frames: int = 4) -> Tuple[List[Dict[str, str]], Dict[str, Any]]:
+    """Extract up to 4 resized JPEG keyframes + metadata using bundled ffmpeg (safe for 512MB RAM)."""
+    if not HAS_FFMPEG or not FFMPEG_EXE:
+        raise RuntimeError("Video frame extractor (ffmpeg) is unavailable on server.")
+    safe_ext = ext if ext in VIDEO_EXTS else ".mp4"
+    meta: Dict[str, Any] = {"duration_sec": 0.0, "resolution": "", "size_kb": round(len(video_bytes) / 1024, 1)}
+    frames: List[Dict[str, str]] = []
+    with tempfile.TemporaryDirectory() as td:
+        in_path = os.path.join(td, f"input{safe_ext}")
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+
+        # Probe metadata via ffmpeg -i stderr
+        probe = subprocess.run([FFMPEG_EXE, "-i", in_path], capture_output=True, text=True, timeout=15)
+        stderr = probe.stderr or ""
+        m_dur = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+        if m_dur:
+            hrs, mins, secs = int(m_dur.group(1)), int(m_dur.group(2)), float(m_dur.group(3))
+            meta["duration_sec"] = round(hrs * 3600 + mins * 60 + secs, 2)
+        m_res = re.search(r"Video:.*?(\d{2,5}x\d{2,5})", stderr)
+        if m_res:
+            meta["resolution"] = m_res.group(1)
+
+        dur = meta["duration_sec"] or 4.0
+        n = max(1, min(max_frames, 4))
+        if dur <= 1.2:
+            timestamps = [0.0]
+        else:
+            timestamps = [round((dur * (i + 0.5)) / n, 2) for i in range(n)]
+
+        for idx, ts in enumerate(timestamps):
+            out_jpg = os.path.join(td, f"frame_{idx}.jpg")
+            cmd = [
+                FFMPEG_EXE, "-y",
+                "-ss", str(ts),
+                "-i", in_path,
+                "-frames:v", "1",
+                "-vf", "scale='min(768,iw)':-2",
+                "-q:v", "6",
+                out_jpg,
+            ]
+            subprocess.run(cmd, capture_output=True, timeout=20)
+            if os.path.isfile(out_jpg) and os.path.getsize(out_jpg) > 200:
+                with open(out_jpg, "rb") as jf:
+                    b64 = base64.b64encode(jf.read()).decode("ascii")
+                frames.append({
+                    "b64": b64,
+                    "mime": "image/jpeg",
+                    "timestamp_sec": ts,
+                    "dataUrl": f"data:image/jpeg;base64,{b64}",
+                })
+
+        if not frames:
+            raise RuntimeError("Could not extract any frames from this video file.")
+    return frames, meta
+
+
 @app.post("/api/file/extract")
 async def api_file_extract(
     file: UploadFile = File(...),
@@ -1962,31 +2170,44 @@ async def api_file_extract(
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    fname = (file.filename or "file.txt")[:120]
+    fname = (file.filename or "file.txt")[:140]
+    low = fname.lower()
     raw = await file.read()
-    if len(raw) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 8 MB).")
 
-    text = ""
-    if fname.lower().endswith(".pdf"):
-        if not HAS_PYPDF:
-            raise HTTPException(status_code=400, detail="PDF reader is not available on server.")
+    if low.endswith(VIDEO_EXTS) or (file.content_type or "").startswith("video/"):
+        if len(raw) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Video too large (max 25 MB on Render Free tier).")
+        ext = os.path.splitext(low)[1] or ".mp4"
         try:
-            reader = PdfReader(io.BytesIO(raw))
-            pages = [(p.extract_text() or "").strip() for p in reader.pages[:25]]
-            text = "\n\n".join([t for t in pages if t])
+            frames, meta = await asyncio.to_thread(_extract_video_frames_ffmpeg, raw, ext, 4)
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Could not read PDF: {str(e)[:120]}")
-    else:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("latin-1", errors="ignore")
+            raise HTTPException(status_code=400, detail=f"Could not analyze video: {str(e)[:140]}")
+        summary = (
+            f"Video file: {fname} | Duration: {meta['duration_sec']}s | "
+            f"Resolution: {meta['resolution'] or 'unknown'} | "
+            f"Extracted {len(frames)} key frames ({', '.join(str(fr['timestamp_sec']) + 's' for fr in frames)})."
+        )
+        log.info("[File:Video] %s -> %d frames, dur=%.2fs", fname, len(frames), meta["duration_sec"])
+        return {
+            "kind": "video",
+            "file_name": fname,
+            "frames": frames,
+            "meta": meta,
+            "text": summary,
+            "chars": len(summary),
+        }
 
-    text = text.strip()
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 10 MB).")
+
+    try:
+        text = await asyncio.to_thread(_extract_document_text, fname, raw)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read file: {str(e)[:140]}")
+
     if len(text) > 35000:
         text = text[:35000] + "\n...(truncated for length)"
-    return {"file_name": fname, "text": text, "chars": len(text)}
+    return {"kind": "document", "file_name": fname, "text": text, "chars": len(text)}
 
 
 # ---- AI CHAT ----
@@ -1998,17 +2219,65 @@ async def api_chat(
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    if not req.messages and not req.file_text and not req.image_b64:
+    has_any_media = bool(req.image_b64 or req.images or req.video_frames or req.file_b64 or req.file_text)
+    if not req.messages and not has_any_media:
         raise HTTPException(status_code=400, detail="Please type a message.")
 
     msgs = [dict(m) for m in (req.messages or []) if (m.get("content") or "").strip()][-18:]
     if not msgs:
         msgs = [{"role": "user", "content": "Please analyze the attached item."}]
 
-    if req.file_text.strip():
-        fname = req.file_name or "attached file"
+    # Collect all vision images (single photo, multi-image array, and/or video keyframes)
+    vision_images: List[Tuple[str, str]] = []
+    if req.image_b64:
+        vision_images.append((req.image_b64, req.image_mime or "image/jpeg"))
+    for item in (req.images or []) + (req.video_frames or []):
+        if isinstance(item, dict):
+            b = item.get("b64") or item.get("dataUrl") or item.get("data") or ""
+            mm = item.get("mime") or "image/jpeg"
+            if b:
+                vision_images.append((b, mm))
+
+    extra_file_text = (req.file_text or "").strip()
+    fname = (req.file_name or "attached file").strip()
+
+    # Optional direct base64 file/document/video upload inside /api/chat JSON
+    if req.file_b64 and not extra_file_text:
+        try:
+            raw_in = (req.file_b64 or "").strip()
+            explicit_mime = (req.file_mime or "").strip().lower()
+            if raw_in.startswith("data:"):
+                m_du = re.match(r"^data:([^;,]+);base64,(.*)$", raw_in, flags=re.DOTALL | re.IGNORECASE)
+                if m_du:
+                    explicit_mime = m_du.group(1).strip().lower() or explicit_mime
+                    raw_in = m_du.group(2).strip()
+            raw_b64 = re.sub(r"\s+", "", raw_in)
+            raw_bytes = base64.b64decode(raw_b64)
+            low_name = fname.lower()
+            if low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or explicit_mime.startswith("image/"):
+                img_mm = explicit_mime if explicit_mime.startswith("image/") else (
+                    "image/png" if low_name.endswith(".png") else ("image/webp" if low_name.endswith(".webp") else "image/jpeg")
+                )
+                vision_images.append((raw_b64, img_mm))
+            elif low_name.endswith(VIDEO_EXTS) or explicit_mime.startswith("video/"):
+                if len(raw_bytes) <= 25 * 1024 * 1024:
+                    ext = os.path.splitext(low_name)[1] or ".mp4"
+                    frames, meta = await asyncio.to_thread(_extract_video_frames_ffmpeg, raw_bytes, ext, 4)
+                    for fr in frames:
+                        vision_images.append((fr["b64"], fr["mime"]))
+                    extra_file_text = (
+                        f"Video file: {fname} | Duration: {meta['duration_sec']}s | "
+                        f"Resolution: {meta['resolution'] or 'unknown'} | "
+                        f"Extracted {len(frames)} key frames for visual analysis."
+                    )
+            else:
+                extra_file_text = await asyncio.to_thread(_extract_document_text, fname, raw_bytes)
+        except Exception as e:
+            log.warning("[Chat:FileB64] extraction failed for %s: %s", fname, str(e)[:120])
+
+    if extra_file_text:
         msgs[-1]["content"] = (
-            f"{msgs[-1]['content']}\n\n--- Attached File: {fname} ---\n{req.file_text.strip()[:28000]}\n--- End File ---"
+            f"{msgs[-1]['content']}\n\n--- Attached File: {fname} ---\n{extra_file_text[:28000]}\n--- End File ---"
         )
 
     persona_obj = PERSONAS_MAP.get(req.persona or "general", PERSONAS_MAP["general"])
@@ -2026,11 +2295,17 @@ async def api_chat(
             0.75,
             2048,
             False,
+            vision_images,
         )
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    return {"reply": res["text"], "model": res["model"], "provider": res["provider"]}
+    return {
+        "reply": res["text"],
+        "model": res["model"],
+        "provider": res["provider"],
+        "vision_frames": len(_merge_vision_images(req.image_b64, req.image_mime, vision_images)),
+    }
 
 
 # ---- VIDEO SCRIPT PACK ----
@@ -2438,6 +2713,7 @@ async def api_voice_preview(
             )
 
 
+@app.post("/api/tts")
 @app.post("/api/tts/chunk")
 async def api_tts_chunk(
     req: TtsChunkReq,
@@ -2449,7 +2725,9 @@ async def api_tts_chunk(
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Chunk text cannot be empty.")
-    prov, vid = _resolve_strict_voice(req.voice_id, req.provider)
+    vid_in = (req.voice_id or "").strip() or DEFAULT_NEURAL_VOICE
+    prov_in = (req.provider or "neural").strip().lower() or "neural"
+    prov, vid = _resolve_strict_voice(vid_in, prov_in)
     emo_id = req.emotion or "neutral"
     emo = EMOTIONS_MAP.get(emo_id, EMOTIONS_MAP["neutral"])
     log.info("[TTS:Chunk] provider=%s voice=%s emotion=%s chars=%d", prov, vid, emo_id, len(text))

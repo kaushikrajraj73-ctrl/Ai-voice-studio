@@ -153,14 +153,19 @@
               ></textarea>
               <div class="composer-bar">
                 <div class="composer-tools">
-                  <label class="tool-pill" title="Attach Photo">
+                  <label class="tool-pill" title="Attach Photo (JPG, PNG, WEBP)">
                     📷 <span>Photo</span>
-                    <input id="chatPhotoInput" type="file" accept="image/*" style="display:none;" onchange="handlePhotoSelected(this)" />
+                    <input id="chatPhotoInput" type="file" accept=".jpg,.jpeg,.png,.webp,image/*" style="display:none;" onchange="handlePhotoSelected(this)" />
                   </label>
-                  <label class="tool-pill" title="Attach File (TXT, PDF, code)">
+                  <label class="tool-pill" title="Attach Document or Code (PDF, DOCX, TXT, MD, CSV, JSON, PY, JS, HTML)">
                     📎 <span>File</span>
-                    <input id="chatFileInput" type="file" accept=".txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.java,.cpp,.c,.pdf" style="display:none;" onchange="handleFileSelected(this)" />
+                    <input id="chatFileInput" type="file" accept=".pdf,.docx,.txt,.md,.csv,.json,.py,.js,.ts,.html,.css,.java,.cpp,.c,.mp4,.mov,.webm" style="display:none;" onchange="handleFileSelected(this)" />
                   </label>
+                  <label class="tool-pill" title="Attach Video (MP4, MOV, WEBM)">
+                    🎬 <span>Video</span>
+                    <input id="chatVideoInput" type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" style="display:none;" onchange="handleVideoSelected(this)" />
+                  </label>
+                  <select id="chatModelSelectInline" class="composer-model-select" onchange="onChatModelChange(this.value)" title="Select AI Model"></select>
                   <button id="micBtn" class="tool-pill" type="button" onclick="toggleMic()" title="Voice input">
                     🎤 <span id="micLabel">Mic</span>
                   </button>
@@ -550,7 +555,7 @@
 
           <div class="insp-section">
             <div class="insp-title">Model</div>
-            <select id="chatModelSelect" class="select" onchange="saveUserSettings()"></select>
+            <select id="chatModelSelect" class="select" onchange="onChatModelChange(this.value)"></select>
             <p style="font-size:11.5px;color:var(--text-muted);margin:8px 0 0;">
               Fast hybrid fallback switches automatically if a provider hits a limit.
             </p>
