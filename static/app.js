@@ -946,6 +946,23 @@ function updateActiveVoiceBadge() {
 /* ============================================================
  * MARKDOWN RENDERER (SAFE, ZERO EXTERNAL LIB)
  * ============================================================ */
+function _highlightCodeHtml(rawCode, lang = '') {
+  // Single-pass tokenizer on escaped code so tags never collide
+  const l = String(lang || '').toLowerCase();
+  const isMarkup = l === 'html' || l === 'xml' || l === 'svg';
+  let escaped = esc(rawCode);
+  if (isMarkup) return escaped;
+  const kwRe = /\b(def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|lambda|None|True|False|and|or|not|in|is|function|const|let|var|new|switch|case|break|continue|default|throw|catch|typeof|export|struct|fn|pub|int|float|double|char|void|bool|string|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ORDER|BY|LIMIT)\b/g;
+  const tokenRe = /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;|&#39;(?:\\.|[^&]|&(?!#39;))*?&#39;|`(?:\\.|[^`])*?`|\b\d+(?:\.\d+)?\b|\b(?:def|class|return|import|from|as|if|elif|else|for|while|try|except|finally|with|async|await|lambda|None|True|False|and|or|not|in|is|function|const|let|var|new|switch|case|break|continue|default|throw|catch|typeof|export|struct|fn|pub|int|float|double|char|void|bool|string|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ORDER|BY|LIMIT)\b)/g;
+  return escaped.replace(tokenRe, (tok) => {
+    if (tok.startsWith('//') || tok.startsWith('#') || tok.startsWith('/*')) return `<span class="tok-cmt">${tok}</span>`;
+    if (tok.startsWith('&quot;') || tok.startsWith('&#39;') || tok.startsWith('`')) return `<span class="tok-str">${tok}</span>`;
+    if (/^\d/.test(tok)) return `<span class="tok-num">${tok}</span>`;
+    if (kwRe.test(tok)) { kwRe.lastIndex = 0; return `<span class="tok-kw">${tok}</span>`; }
+    return tok;
+  });
+}
+
 function renderMarkdown(raw) {
   const src = String(raw || '');
   const codeBlocks = [];
@@ -982,7 +999,7 @@ function renderMarkdown(raw) {
     if (cbMatch) {
       closeLists();
       const cb = codeBlocks[Number(cbMatch[1])];
-      const safeCode = esc(cb.code);
+      const safeCode = _highlightCodeHtml(cb.code, cb.lang);
       const b64 = btoa(unescape(encodeURIComponent(cb.code)));
       html += `<div class="code-block"><div class="code-head"><span>${esc(cb.lang)}</span><button class="msg-act-btn" onclick="copyCodeB64('${b64}')">Copy</button></div><pre><code>${safeCode}</code></pre></div>`;
       continue;
@@ -1164,7 +1181,7 @@ function renderChatMessages() {
   }).join('');
 
   if (STATE.chatStreaming) {
-    box.innerHTML += `<div class="msg-row assistant"><div class="typing-dots"><span></span><span></span><span></span></div></div>`;
+    box.innerHTML += `<div class="msg-row assistant"><div class="thinking-bubble"><div class="typing-dots"><span></span><span></span><span></span></div><span class="thinking-label">Kaushik AI सोच रहा है...</span></div></div>`;
   }
   box.scrollTop = box.scrollHeight;
 }
@@ -1236,7 +1253,6 @@ async function sendChatMessage(overrideText = null) {
   };
   chat.messages.push(userMsg);
   chat.updatedAt = Date.now();
-  await idbPut('chats', chat);
 
   const imgB64 = STATE.pendingPhoto ? STATE.pendingPhoto.b64 : '';
   const imgMime = STATE.pendingPhoto ? STATE.pendingPhoto.mime : 'image/jpeg';
@@ -1253,9 +1269,13 @@ async function sendChatMessage(overrideText = null) {
   STATE.pendingPhoto = null;
   STATE.pendingFile = null;
   STATE.pendingVideo = null;
+  // Render user bubble + "Kaushik AI सोच रहा है..." INSTANTLY before IndexedDB write finishes
+  STATE.chatStreaming = true;
   renderAttachments();
   renderChatHistoryList();
+  renderChatMessages();
 
+  await idbPut('chats', chat);
   await fetchChatReply(chat, { imgB64, imgMime, videoFrames, fName, fMime, fText });
 }
 
@@ -1269,7 +1289,7 @@ async function fetchChatReply(chat, attach = {}) {
   renderChatMessages();
 
   try {
-    const payloadMsgs = chat.messages.slice(-16).map((m) => ({ role: m.role, content: m.content }));
+    const payloadMsgs = chat.messages.slice(-24).map((m) => ({ role: m.role, content: m.content }));
     const imagesList = [];
     if (attach.imgB64) imagesList.push({ b64: attach.imgB64, mime: attach.imgMime || 'image/jpeg' });
     const vFrames = Array.isArray(attach.videoFrames) ? attach.videoFrames : [];
@@ -1558,11 +1578,38 @@ function handlePhotoSelected(inp) {
 }
 
 function _loadImageFileAsPending(file) {
+  const MAX_IMG_BYTES = 10 * 1024 * 1024;
+  if (!file) return;
+  if (file.size > MAX_IMG_BYTES) {
+    toast('Image is too large (max 10 MB). Please pick a smaller photo.', 'error');
+    return;
+  }
+  const lowName = String(file.name || '').toLowerCase();
+  const isGif = file.type === 'image/gif' || lowName.endsWith('.gif');
+  const isPng = file.type === 'image/png' || lowName.endsWith('.png');
+  const isWebp = file.type === 'image/webp' || lowName.endsWith('.webp');
+  const origMime = isGif ? 'image/gif' : (isPng ? 'image/png' : (isWebp ? 'image/webp' : 'image/jpeg'));
+
   const reader = new FileReader();
   reader.onload = () => {
+    const rawDataUrl = String(reader.result || '');
+    // Preserve small GIF/PNG directly so screenshots & diagrams stay razor-sharp for OCR
+    if ((isGif || isPng) && file.size <= 1.2 * 1024 * 1024 && rawDataUrl.includes(',')) {
+      const b64 = rawDataUrl.split(',')[1];
+      const probe = new Image();
+      probe.onload = () => {
+        STATE.pendingPhoto = { dataUrl: rawDataUrl, b64, mime: origMime, name: file.name };
+        renderAttachments();
+        toast(`Photo attached (${Math.round((b64.length * 0.75) / 1024)} KB)`);
+      };
+      probe.onerror = () => toast('This image file appears corrupted or unsupported. Please try another photo.', 'error');
+      probe.src = rawDataUrl;
+      return;
+    }
+
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1024;
+      const maxDim = 1280;
       let w = img.width, h = img.height;
       if (w > maxDim || h > maxDim) {
         const sc = maxDim / Math.max(w, h);
@@ -1574,19 +1621,25 @@ function _loadImageFileAsPending(file) {
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
-      let dataUrl = c.toDataURL('image/jpeg', 0.80);
-      if (dataUrl.length > 600000) {
-        dataUrl = c.toDataURL('image/jpeg', 0.64);
+      let outMime = isPng ? 'image/png' : 'image/jpeg';
+      let dataUrl = outMime === 'image/png' ? c.toDataURL('image/png') : c.toDataURL('image/jpeg', 0.85);
+      if (dataUrl.length > 900000) {
+        outMime = 'image/jpeg';
+        dataUrl = c.toDataURL('image/jpeg', 0.78);
+      }
+      if (dataUrl.length > 1400000) {
+        outMime = 'image/jpeg';
+        dataUrl = c.toDataURL('image/jpeg', 0.65);
       }
       const b64 = dataUrl.split(',')[1];
-      STATE.pendingPhoto = { dataUrl, b64, mime: 'image/jpeg', name: file.name };
+      STATE.pendingPhoto = { dataUrl, b64, mime: outMime, name: file.name };
       renderAttachments();
       toast(`Photo attached (${Math.round((b64.length * 0.75) / 1024)} KB)`);
     };
-    img.onerror = () => toast('Could not read image file', 'error');
-    img.src = reader.result;
+    img.onerror = () => toast('This image file appears corrupted or unsupported. Please try a JPEG, PNG, WEBP, or GIF.', 'error');
+    img.src = rawDataUrl;
   };
-  reader.onerror = () => toast('Could not load image file', 'error');
+  reader.onerror = () => toast('Could not load image file. Please try again.', 'error');
   reader.readAsDataURL(file);
 }
 

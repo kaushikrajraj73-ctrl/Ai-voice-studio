@@ -52,10 +52,12 @@ log = logging.getLogger("Kaushik_AI_Studio")
 # ================= BRANDING & SYSTEM RULES =================
 APP_NAME = "Kaushik_AI_Studio"
 CREATOR_PROMPT_RULE = (
-    "Act as a normal, helpful AI assistant. Do NOT randomly mention your creator or developer in regular answers. "
-    "ONLY if the user explicitly asks who built/created this website or app, reply that this web app "
-    "(Kaushik_AI_Studio) was built by Kaushik Raj. If asked specifically about the underlying AI model/API, "
-    "answer that accurately."
+    "You are Kaushik AI, a sharp, helpful, and accurate multimodal AI assistant created by Kaushik Raj. "
+    "Always respond naturally in the exact language/script the user uses (Hindi, Hinglish, or English). "
+    "Give clear, accurate, direct answers without hallucinating or being lazy. "
+    "When analyzing images, describe and solve exactly what is shown. "
+    "Never misspell your own name or the creator's name (Kaushik AI / Kaushik Raj). "
+    "Use clean formatting with bullet points or code blocks when helpful."
 )
 
 # ================= PATHS & BUNDLED FFMPEG =================
@@ -77,7 +79,8 @@ HAS_FFMPEG = bool(FFMPEG_EXE and os.path.exists(FFMPEG_EXE))
 HASH_METHOD = "pbkdf2:sha256:260000"  # low RAM, safe for 512MB Render Free tier
 KEY_COOLDOWN_SEC = 60  # short 60s cooldown on 429 / rate-limit / timeout errors
 AUTH_COOLDOWN_SEC = 300  # 5-minute cooldown on 401/403 auth errors
-AI_REQ_TIMEOUT_SEC = 9  # fast failover so chat never stalls
+AI_REQ_TIMEOUT_SEC = 15  # balanced timeout so detailed replies never stall or cut short
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB cap with clear error message
 
 # Lightweight server-side TTS preview cache (prevents wasting Gemini TTS quota)
 PREVIEW_CACHE_DIR = os.environ.get("PREVIEW_CACHE_DIR") or "/tmp/tts_preview_cache"
@@ -255,8 +258,8 @@ CHAT_MODELS = [
     {"id": "openrouter/free", "label": "OpenRouter Auto (Free)", "provider": "openrouter"},
 ]
 
-GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
-GEMINI_VISION_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+GEMINI_VISION_FALLBACKS = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
 CLOUDFLARE_TEXT_FALLBACKS = [
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-3.1-8b-instruct",
@@ -277,7 +280,7 @@ OPENROUTER_VISION_FALLBACKS = [
     "qwen/qwen2.5-vl-72b-instruct:free",
     "openrouter/free",
 ]
-VISION_REQ_TIMEOUT_SEC = 22
+VISION_REQ_TIMEOUT_SEC = 28
 
 # ================= SQLITE AUTH & TOKEN HELPERS =================
 _DB_LOCK = threading.Lock()
@@ -1667,17 +1670,37 @@ def call_openrouter_text(
     return content, data.get("model") or model_id
 
 
+def _detect_image_mime_from_bytes(raw_bytes: bytes, fallback_mime: str = "image/jpeg") -> str:
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if raw_bytes[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return fallback_mime if fallback_mime.startswith("image/") else "image/jpeg"
+
+
 def _normalize_image_input(image_b64: str, image_mime: str = "image/jpeg") -> Tuple[str, str]:
     raw = (image_b64 or "").strip()
-    mime = (image_mime or "image/jpeg").strip() or "image/jpeg"
+    mime = (image_mime or "image/jpeg").strip().lower() or "image/jpeg"
     if not raw:
         return "", mime
     if raw.startswith("data:"):
         m = re.match(r"^data:([^;,]+);base64,(.*)$", raw, flags=re.DOTALL | re.IGNORECASE)
         if m:
-            mime = m.group(1).strip() or mime
+            mime = m.group(1).strip().lower() or mime
             raw = m.group(2).strip()
     raw = re.sub(r"\s+", "", raw)
+    # Inspect leading bytes to verify exact MIME type (JPEG/PNG/WEBP/GIF)
+    try:
+        head_pad = raw[:64]
+        head_pad += "=" * ((4 - len(head_pad) % 4) % 4)
+        head_bytes = base64.b64decode(head_pad)
+        mime = _detect_image_mime_from_bytes(head_bytes, mime)
+    except Exception:
+        pass
     return raw, mime
 
 
@@ -1688,19 +1711,19 @@ def route_ai_text(
     user_keys: Optional[Dict[str, Any]] = None,
     image_b64: str = "",
     image_mime: str = "image/jpeg",
-    temperature: float = 0.75,
-    max_tokens: int = 2048,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
     json_mode: bool = False,
     images: Optional[List[Tuple[str, str]]] = None,
 ) -> Dict[str, Any]:
-    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI (all accounts) -> OpenRouter (vision-aware)."""
+    """Fast hybrid priority chain: Gemini (2.5-flash -> 1.5-flash) -> Cloudflare Workers AI (all accounts) -> OpenRouter (vision-aware)."""
     sel = (selected_model or "auto").strip()
     ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
     merged_imgs = _merge_vision_images(image_b64, image_mime, images)
     img_b64, img_mime = merged_imgs[0] if merged_imgs else ("", image_mime or "image/jpeg")
     has_image = bool(merged_imgs)
 
-    # Always guarantee creator attribution rule is present on ALL providers
+    # Always guarantee Kaushik AI identity & accuracy instruction is present on ALL providers
     full_sys = system_prompt.strip()
     if CREATOR_PROMPT_RULE not in full_sys:
         full_sys = _build_full_system_prompt(full_sys)
@@ -1708,14 +1731,15 @@ def route_ai_text(
         noun = "video keyframe images" if len(merged_imgs) > 1 else "image"
         full_sys += (
             f"\n\nThe user has attached {len(merged_imgs)} {noun} to this message. Carefully inspect "
-            "what is actually visible and accurately describe or answer the user's question. "
-            "Do NOT claim you cannot see uploaded photos, files, or video frames."
+            "every detail visible (text, Hindi/English OCR, math equations, diagrams, code errors, charts, objects) "
+            "and give a crisp, accurate, step-by-step answer. "
+            "Never claim you cannot see or analyze uploaded photos, screenshots, or video frames."
         )
         log.info("[AI:Vision] routing count=%d first_mime=%s first_b64_bytes=%d sel=%s", len(merged_imgs), img_mime, len(img_b64), sel)
 
     if has_image:
         # Always route images & video frames to vision-capable models!
-        # Priority: Gemini 2.5 Flash -> Cloudflare Llama 3.2 11B Vision (all accounts) -> OpenRouter Vision
+        # Priority: Gemini 2.5 Flash -> Gemini 1.5 Flash -> Cloudflare Llama 3.2 11B Vision -> OpenRouter Vision
         # (Honor user's explicit vision choice first.)
         if sel != "auto" and sel.startswith("@cf/") and ("vision" in sel.lower() or "llava" in sel.lower()):
             order = ["cloudflare", "gemini", "openrouter"]
@@ -1729,25 +1753,25 @@ def route_ai_text(
             order = ["gemini", "cloudflare", "openrouter"]
             cf_models = CLOUDFLARE_VISION_FALLBACKS[:2]
             or_models = OPENROUTER_VISION_FALLBACKS[:3]
-        gem_models = GEMINI_VISION_FALLBACKS[:2]
+        gem_models = GEMINI_VISION_FALLBACKS[:3]
     elif sel != "auto" and sel.startswith("gemini-"):
         order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:1]
+        gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_FALLBACKS[:2]
     elif sel != "auto" and sel.startswith("@cf/"):
         order = ["cloudflare", "gemini", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:1]
+        gem_models = GEMINI_TEXT_FALLBACKS[:2]
         cf_models = [sel] + [m for m in CLOUDFLARE_TEXT_FALLBACKS if m != sel][:1]
         or_models = OPENROUTER_FALLBACKS[:2]
     elif sel != "auto" and "/" in sel:
         order = ["openrouter", "gemini", "cloudflare"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:1]
+        gem_models = GEMINI_TEXT_FALLBACKS[:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = [sel] + [m for m in OPENROUTER_FALLBACKS if m != sel][:1]
     else:
         order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:1]
+        gem_models = GEMINI_TEXT_FALLBACKS[:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_FALLBACKS[:2]
 
@@ -2650,57 +2674,79 @@ async def api_chat(
     if not req.messages and not has_any_media:
         raise HTTPException(status_code=400, detail="Please type a message.")
 
-    msgs = [dict(m) for m in (req.messages or []) if (m.get("content") or "").strip()][-18:]
+    msgs = [dict(m) for m in (req.messages or []) if (m.get("content") or "").strip()][-24:]
     if not msgs:
         msgs = [{"role": "user", "content": "Please analyze the attached item."}]
 
-    # Collect all vision images (single photo, multi-image array, and/or video keyframes)
+    # Collect & validate all vision images (single photo, multi-image array, and/or video keyframes)
     vision_images: List[Tuple[str, str]] = []
     if req.image_b64:
-        vision_images.append((req.image_b64, req.image_mime or "image/jpeg"))
+        b64_n, mm_n = _normalize_image_input(req.image_b64, req.image_mime or "image/jpeg")
+        if b64_n:
+            est_bytes = (len(b64_n) * 3) // 4
+            if est_bytes > MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=400, detail="Image is too large (max 10 MB). Please choose a smaller photo.")
+            try:
+                base64.b64decode(b64_n, validate=True)
+            except Exception:
+                raise HTTPException(status_code=400, detail="Uploaded image data looks corrupted. Please re-upload a valid JPEG, PNG, WEBP, or GIF.")
+            vision_images.append((b64_n, mm_n))
     for item in (req.images or []) + (req.video_frames or []):
         if isinstance(item, dict):
             b = item.get("b64") or item.get("dataUrl") or item.get("data") or ""
             mm = item.get("mime") or "image/jpeg"
             if b:
-                vision_images.append((b, mm))
+                b64_n, mm_n = _normalize_image_input(b, mm)
+                est_bytes = (len(b64_n) * 3) // 4
+                if est_bytes > MAX_IMAGE_BYTES:
+                    raise HTTPException(status_code=400, detail="An attached image is too large (max 10 MB).")
+                vision_images.append((b64_n, mm_n))
 
     extra_file_text = (req.file_text or "").strip()
     fname = (req.file_name or "attached file").strip()
 
     # Optional direct base64 file/document/video upload inside /api/chat JSON
     if req.file_b64 and not extra_file_text:
+        raw_in = (req.file_b64 or "").strip()
+        explicit_mime = (req.file_mime or "").strip().lower()
+        if raw_in.startswith("data:"):
+            m_du = re.match(r"^data:([^;,]+);base64,(.*)$", raw_in, flags=re.DOTALL | re.IGNORECASE)
+            if m_du:
+                explicit_mime = m_du.group(1).strip().lower() or explicit_mime
+                raw_in = m_du.group(2).strip()
+        raw_b64 = re.sub(r"\s+", "", raw_in)
         try:
-            raw_in = (req.file_b64 or "").strip()
-            explicit_mime = (req.file_mime or "").strip().lower()
-            if raw_in.startswith("data:"):
-                m_du = re.match(r"^data:([^;,]+);base64,(.*)$", raw_in, flags=re.DOTALL | re.IGNORECASE)
-                if m_du:
-                    explicit_mime = m_du.group(1).strip().lower() or explicit_mime
-                    raw_in = m_du.group(2).strip()
-            raw_b64 = re.sub(r"\s+", "", raw_in)
-            raw_bytes = base64.b64decode(raw_b64)
-            low_name = fname.lower()
-            if low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or explicit_mime.startswith("image/"):
-                img_mm = explicit_mime if explicit_mime.startswith("image/") else (
-                    "image/png" if low_name.endswith(".png") else ("image/webp" if low_name.endswith(".webp") else "image/jpeg")
+            raw_bytes = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Could not read '{fname}' — file data is corrupted.")
+        low_name = fname.lower()
+        if low_name.endswith((".jpg", ".jpeg", ".png", ".webp", ".gif")) or explicit_mime.startswith("image/"):
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=400, detail=f"Image '{fname}' is too large (max 10 MB).")
+            img_mm = _detect_image_mime_from_bytes(raw_bytes, explicit_mime or "image/jpeg")
+            vision_images.append((raw_b64, img_mm))
+        elif low_name.endswith(VIDEO_EXTS) or explicit_mime.startswith("video/"):
+            if len(raw_bytes) > 25 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail=f"Video '{fname}' is too large (max 25 MB).")
+            try:
+                ext = os.path.splitext(low_name)[1] or ".mp4"
+                frames, meta = await asyncio.to_thread(_extract_video_frames_ffmpeg, raw_bytes, ext, 4)
+                for fr in frames:
+                    vision_images.append((fr["b64"], fr["mime"]))
+                extra_file_text = (
+                    f"Video file: {fname} | Duration: {meta['duration_sec']}s | "
+                    f"Resolution: {meta['resolution'] or 'unknown'} | "
+                    f"Extracted {len(frames)} key frames for visual analysis."
                 )
-                vision_images.append((raw_b64, img_mm))
-            elif low_name.endswith(VIDEO_EXTS) or explicit_mime.startswith("video/"):
-                if len(raw_bytes) <= 25 * 1024 * 1024:
-                    ext = os.path.splitext(low_name)[1] or ".mp4"
-                    frames, meta = await asyncio.to_thread(_extract_video_frames_ffmpeg, raw_bytes, ext, 4)
-                    for fr in frames:
-                        vision_images.append((fr["b64"], fr["mime"]))
-                    extra_file_text = (
-                        f"Video file: {fname} | Duration: {meta['duration_sec']}s | "
-                        f"Resolution: {meta['resolution'] or 'unknown'} | "
-                        f"Extracted {len(frames)} key frames for visual analysis."
-                    )
-            else:
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Could not process video '{fname}': {str(e)[:120]}")
+        else:
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise HTTPException(status_code=400, detail=f"File '{fname}' is too large (max 10 MB).")
+            try:
                 extra_file_text = await asyncio.to_thread(_extract_document_text, fname, raw_bytes)
-        except Exception as e:
-            log.warning("[Chat:FileB64] extraction failed for %s: %s", fname, str(e)[:120])
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Could not extract text from '{fname}': {str(e)[:120]}")
 
     if extra_file_text:
         msgs[-1]["content"] = (
@@ -2719,8 +2765,8 @@ async def api_chat(
             ukeys,
             req.image_b64,
             req.image_mime,
-            0.75,
-            2048,
+            0.7,
+            4096,
             False,
             vision_images,
         )

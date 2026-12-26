@@ -891,12 +891,35 @@ input[type="range"].m3-range {
   line-height: 1.5;
 }
 .code-block pre code { background: none; padding: 0; }
+.tok-kw { color: #1A73E8; font-weight: 600; }
+.tok-str { color: #188038; }
+.tok-cmt { color: #70757A; font-style: italic; }
+.tok-num { color: #B06000; }
+[data-theme="dark"] .tok-kw { color: #8AB4F8; }
+[data-theme="dark"] .tok-str { color: #81C995; }
+[data-theme="dark"] .tok-cmt { color: #9AA0A6; }
+[data-theme="dark"] .tok-num { color: #FDD663; }
 
+.thinking-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 18px 18px 18px 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+}
+.thinking-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
 .typing-dots {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 8px 4px;
+  padding: 2px 0;
 }
 .typing-dots span {
   width: 7px;
