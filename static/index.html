@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>AI Voice Studio</title>
-  <meta name="description" content="Clean AI chat, 339 natural voices, one-click video scripts, and studio audio editor." />
+  <title>Kaushik_AI_Studio</title>
+  <meta name="description" content="Kaushik_AI_Studio — Smart AI chat, 339 natural voices, one-click video scripts, audio trimmer, and client-side hybrid video editor." />
   <meta name="theme-color" content="#FFFFFF" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
@@ -18,7 +18,7 @@
 </head>
 <body>
 
-  <!-- WAKE-UP BANNER (Shown if server takes >3s) -->
+  <!-- WAKE-UP BANNER -->
   <div id="wakeupBanner" class="wakeup-banner" style="display:none;">
     <span class="spinner"></span>
     <span>Waking up cloud server, please wait ~30–50s...</span>
@@ -31,10 +31,10 @@
   <main id="authScreen" class="auth-screen" style="display:none;">
     <div class="auth-card">
       <div class="auth-brand">
-        <img src="/static/icon.svg" alt="AI Voice Studio" class="brand-icon" />
+        <img src="/static/icon.svg" alt="Kaushik_AI_Studio" class="brand-icon" />
         <div>
-          <h1 class="auth-title">AI Voice Studio</h1>
-          <p class="auth-sub">Smart chat, natural voices &amp; audio editor</p>
+          <h1 class="auth-title">Kaushik_AI_Studio</h1>
+          <p class="auth-sub">Smart chat, natural voices &amp; hybrid editor</p>
         </div>
       </div>
 
@@ -63,7 +63,7 @@
       </form>
 
       <p class="auth-hint">
-        Your chats, audio library, and settings are strictly isolated per account.
+        Your chats, audio clips, video drafts, and settings are strictly isolated per account.
       </p>
     </div>
   </main>
@@ -75,7 +75,7 @@
       <div class="topbar-left">
         <button class="icon-btn mobile-only" onclick="toggleSidebar()" aria-label="Open menu">☰</button>
         <img src="/static/icon.svg" alt="" class="brand-icon brand-icon-sm" />
-        <span class="app-name">AI Voice Studio</span>
+        <span class="app-name">Kaushik_AI_Studio</span>
         <span id="statusPill" class="status-pill" title="Connection status">
           <span class="status-dot"></span>
           <span>Connected<span class="status-txt-long"> • Ready</span></span>
@@ -88,7 +88,6 @@
       </div>
     </header>
 
-    <!-- DRAWER BACKDROP -->
     <div id="drawerBackdrop" class="drawer-backdrop" onclick="closeDrawers()"></div>
 
     <!-- 3-COLUMN WORKSPACE -->
@@ -106,7 +105,7 @@
             <span class="nav-ico">🎬</span><span>Video Script</span>
           </button>
           <button class="nav-item" data-view="editor" onclick="switchView('editor')">
-            <span class="nav-ico">✂️</span><span>Audio Editor</span>
+            <span class="nav-ico">✂️</span><span>Editor</span>
           </button>
           <button class="nav-item" data-view="library" onclick="switchView('library')">
             <span class="nav-ico">📚</span><span>Library</span>
@@ -173,7 +172,7 @@
           </div>
         </section>
 
-        <!-- TAB 2: VOICES (309 NEURAL + 30 GEMINI = 339) -->
+        <!-- TAB 2: VOICES -->
         <section id="view-voices" class="view">
           <div class="view-scroll">
             <div class="view-header">
@@ -184,7 +183,6 @@
               <span id="voicesCountPill" class="status-pill">339 Voices</span>
             </div>
 
-            <!-- QUICK GENERATE BAR -->
             <div class="card">
               <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
                 <label for="voiceScriptInput" style="font-size:13px;font-weight:600;">Text to Speak</label>
@@ -205,7 +203,6 @@
               </div>
             </div>
 
-            <!-- SEARCH & FILTERS -->
             <div class="row-wrap" style="margin-bottom:10px;">
               <input id="voiceSearchInput" class="input" type="search" placeholder="Search voice name, language, accent..." style="flex:1;min-width:200px;" oninput="renderVoicesGrid()" />
               <select id="voiceGenderFilter" class="select" style="width:auto;min-width:120px;" onchange="renderVoicesGrid()">
@@ -231,7 +228,7 @@
           </div>
         </section>
 
-        <!-- TAB 3: VIDEO SCRIPT (1-CLICK 45s HINGLISH + SEO PACK) -->
+        <!-- TAB 3: VIDEO SCRIPT -->
         <section id="view-script" class="view">
           <div class="view-scroll">
             <div class="view-header">
@@ -281,7 +278,6 @@
               </button>
             </div>
 
-            <!-- GENERATED PACK -->
             <div id="scriptPackCard" style="display:none;">
               <div class="card">
                 <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
@@ -294,7 +290,8 @@
                   <select id="scriptQuickVoice" class="select" style="flex:1;min-width:190px;" onchange="onQuickVoiceDropdownChange(this.value)"></select>
                   <button class="btn btn-outline btn-sm" onclick="previewQuickDropdownVoice('scriptQuickVoice')">▶ Preview</button>
                   <button class="btn btn-primary btn-sm" onclick="sendScriptPackToVoice()">Send to Voice</button>
-                  <button class="btn btn-tonal btn-sm" onclick="copyTextEl('scriptPackBody', 'Script copied')">Copy</button>
+                  <button class="btn btn-tonal btn-sm" onclick="sendScriptPackToVideoEditor()">Send to Video Editor</button>
+                  <button class="btn btn-outline btn-sm" onclick="copyTextEl('scriptPackBody', 'Script copied')">Copy</button>
                 </div>
               </div>
 
@@ -333,50 +330,175 @@
           </div>
         </section>
 
-        <!-- TAB 4: AUDIO EDITOR -->
+        <!-- TAB 4: HYBRID EDITOR (INSHOT-STYLE VIDEO EDITOR + AUDIO TRIMMER) -->
         <section id="view-editor" class="view">
-          <div class="view-scroll">
-            <div class="view-header">
-              <div>
-                <h1>Audio Editor</h1>
-                <p>Trim start/end, remove silence, and apply studio mastering</p>
+          <div class="editor-shell">
+            <!-- EDITOR TOP SWITCHER -->
+            <div class="editor-topbar">
+              <div class="seg-group" role="tablist">
+                <button id="edSubVideo" class="seg-btn active" onclick="switchEditorSubTab('video')">🎬 Video Studio</button>
+                <button id="edSubAudio" class="seg-btn" onclick="switchEditorSubTab('audio')">✂️ Audio Trimmer</button>
               </div>
-              <label class="btn btn-outline btn-sm" style="cursor:pointer;">
-                Upload Audio
-                <input type="file" accept="audio/*" style="display:none;" onchange="loadLocalAudioIntoEditor(this)" />
-              </label>
+              <div id="vidTopActions" class="row-wrap" style="gap:6px;">
+                <div class="seg-group" role="tablist">
+                  <button id="modeManualBtn" class="seg-btn active" onclick="veSetMode('manual')">Manual Edit</button>
+                  <button id="modeAiBtn" class="seg-btn" onclick="veSetMode('ai')">✨ AI Magic Edit</button>
+                </div>
+                <button class="btn btn-outline btn-xs" onclick="veOpenDrafts()">Drafts</button>
+                <button class="btn btn-tonal btn-xs" onclick="veNewProject()">+ NEW</button>
+                <button class="icon-btn" style="width:30px;height:30px;font-size:14px;" onclick="veUndo()" title="Undo">↶</button>
+                <button class="icon-btn" style="width:30px;height:30px;font-size:14px;" onclick="veRedo()" title="Redo">↷</button>
+                <button id="veExportBtn" class="btn btn-primary btn-xs" onclick="veOpenExportModal()">Export Video</button>
+              </div>
             </div>
 
-            <div class="card">
-              <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px;">
+            <!-- SUB-VIEW A: INSHOT-STYLE CLIENT-SIDE VIDEO STUDIO (0% SERVER VIDEO LOAD) -->
+            <div id="editorVideoPane" class="ve-pane">
+              <!-- AI MAGIC EDIT BAR (shown in AI Magic mode) -->
+              <div id="veAiPanel" class="ve-ai-panel" style="display:none;">
+                <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
+                  <strong style="font-size:13px;color:var(--accent-text);">✨ AI Magic Edit Copilot</strong>
+                  <span style="font-size:11.5px;color:var(--text-muted);">Applies directly to timeline — fine-tune manually anytime</span>
+                </div>
+                <div class="chip-row" style="margin-bottom:8px;">
+                  <button class="chip" onclick="veRunAiPreset('Viral Shorts Auto-Edit')">Viral Shorts Auto-Edit</button>
+                  <button class="chip" onclick="veRunAiPreset('Auto-Captions from Script')">Auto-Captions from Script</button>
+                  <button class="chip" onclick="veRunAiPreset('Cinematic Mood')">Cinematic Mood</button>
+                  <button class="chip" onclick="veRunAiPreset('Fast Beat Cuts')">Fast Beat Cuts</button>
+                </div>
+                <div class="grid-2" style="gap:8px;margin-bottom:8px;">
+                  <input id="veAiScriptInput" class="input" style="padding:8px 10px;font-size:12.5px;" placeholder="Optional script text for synced Hinglish captions..." />
+                  <div class="row-wrap" style="flex-wrap:nowrap;">
+                    <input id="veAiPromptInput" class="input" style="flex:1;padding:8px 10px;font-size:12.5px;" placeholder="Tell AI how to edit (e.g. punchy zoom + warm tone)..." />
+                    <button id="veAiApplyBtn" class="btn btn-primary btn-xs" onclick="veRunAiMagic()">Apply AI</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- CANVAS PREVIEW STAGE -->
+              <div class="ve-stage" id="veStage">
+                <canvas id="veCanvas" width="720" height="1280"></canvas>
+                <div id="veEmptyOverlay" class="ve-empty-overlay">
+                  <div style="font-size:28px;margin-bottom:6px;">🎬</div>
+                  <strong style="font-size:15px;">Client-Side Video Studio</strong>
+                  <p style="font-size:12.5px;color:var(--text-muted);margin:4px 0 12px;">Add photos or videos to start editing — renders 100% on your device.</p>
+                  <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                    + Add Photos / Videos
+                    <input type="file" accept="image/*,video/*" multiple style="display:none;" onchange="veAddMediaFiles(this)" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- TRANSPORT BAR -->
+              <div class="ve-transport">
+                <button id="vePlayBtn" class="send-btn" style="width:34px;height:34px;font-size:14px;" onclick="veTogglePlay()">▶</button>
+                <span id="veTimecode" class="ve-timecode">00:00.0 / 00:00.0</span>
+                <label class="btn btn-tonal btn-xs" style="cursor:pointer;">
+                  + Media
+                  <input type="file" accept="image/*,video/*" multiple style="display:none;" onchange="veAddMediaFiles(this)" />
+                </label>
+                <button class="btn btn-outline btn-xs" onclick="veCaptureFrame()" title="Download current frame as PNG">📸 Capture</button>
+                <button class="btn btn-outline btn-xs" onclick="veSaveProject(true)">💾 Save Draft</button>
+                <span id="veProjectBadge" style="margin-left:auto;font-size:11.5px;color:var(--text-muted);">Untitled Draft</span>
+              </div>
+
+              <!-- MULTI-TRACK TIMELINE -->
+              <div class="ve-timeline-wrap">
+                <div id="veTimeline" class="ve-timeline" onclick="veSeekTimeline(event)">
+                  <div id="vePlayhead" class="ve-playhead" style="left:0px;"></div>
+                  <div class="ve-track">
+                    <div class="ve-track-lbl">Video</div>
+                    <div id="veTrackVideo" class="ve-track-lane"></div>
+                  </div>
+                  <div class="ve-track">
+                    <div class="ve-track-lbl">Overlays</div>
+                    <div id="veTrackOverlay" class="ve-track-lane"></div>
+                  </div>
+                  <div class="ve-track">
+                    <div class="ve-track-lbl">Audio</div>
+                    <div id="veTrackAudio" class="ve-track-lane"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- CONTEXTUAL TOOL DRAWER (opens above bottom toolbar when a tool is tapped) -->
+              <div id="veToolDrawer" class="ve-tool-drawer" style="display:none;"></div>
+
+              <!-- INSHOT TOUCH-FRIENDLY HORIZONTAL BOTTOM TOOLBAR -->
+              <div class="ve-toolbar" id="veToolbar">
+                <button class="ve-tbtn" onclick="veOpenTool('canvas')"><span>📐</span>Canvas</button>
+                <button class="ve-tbtn" onclick="veOpenTool('pip')"><span>🖼️</span>PIP</button>
+                <button class="ve-tbtn" onclick="veOpenTool('sticker')"><span>😀</span>Sticker</button>
+                <button class="ve-tbtn" onclick="veOpenTool('text')"><span>🔤</span>Text</button>
+                <button class="ve-tbtn" onclick="veOpenTool('filter')"><span>🎨</span>Filter</button>
+                <button class="ve-tbtn" onclick="veOpenTool('effect')"><span>✨</span>Effect</button>
+                <button class="ve-tbtn" onclick="veOpenTool('animate')"><span>💫</span>Animate</button>
+                <button class="ve-tbtn" onclick="veOpenTool('transition')"><span>🔀</span>Transition</button>
+                <button class="ve-tbtn" onclick="veOpenTool('audio')"><span>🎵</span>Audio</button>
+                <button class="ve-tbtn" onclick="veOpenTool('duration')"><span>⏱️</span>Duration</button>
+                <button class="ve-tbtn" onclick="veSplitAtPlayhead()"><span>✂️</span>Split</button>
+                <button class="ve-tbtn" onclick="veDuplicateSelected()"><span>⧉</span>Duplicate</button>
+                <button class="ve-tbtn" onclick="veReplaceSelected()"><span>🔄</span>Replace</button>
+                <button class="ve-tbtn" onclick="veOpenTool('crop')"><span>⬒</span>Crop</button>
+                <button class="ve-tbtn" onclick="veOpenTool('transform')"><span>↻</span>Rotate</button>
+                <button class="ve-tbtn" onclick="veOpenTool('opacity')"><span>◐</span>Opacity</button>
+                <button class="ve-tbtn" onclick="veOpenTool('mask')"><span>◯</span>Mask</button>
+                <button class="ve-tbtn" onclick="veFreezeFrame()"><span>❄️</span>Freeze</button>
+                <button class="ve-tbtn" onclick="veOpenTool('speed')"><span>⏩</span>Speed</button>
+                <button class="ve-tbtn" onclick="veToggleReverse()"><span>⏪</span>Reverse</button>
+                <button class="ve-tbtn" onclick="veDeleteSelected()"><span>🗑️</span>Delete</button>
+              </div>
+              <input id="veReplaceInput" type="file" accept="image/*,video/*" style="display:none;" onchange="veOnReplacePicked(this)" />
+              <input id="vePipInput" type="file" accept="image/*,video/*" style="display:none;" onchange="veOnPipPicked(this)" />
+              <input id="veStickerFileInput" type="file" accept="image/*" style="display:none;" onchange="veOnStickerImagePicked(this)" />
+              <input id="veMusicInput" type="file" accept="audio/*" style="display:none;" onchange="veOnAudioFilePicked(this,'music')" />
+              <input id="veSfxInput" type="file" accept="audio/*" style="display:none;" onchange="veOnAudioFilePicked(this,'sfx')" />
+            </div>
+
+            <!-- SUB-VIEW B: AUDIO TRIMMER & MASTERING -->
+            <div id="editorAudioPane" class="view-scroll" style="display:none;">
+              <div class="view-header">
                 <div>
-                  <strong id="editorClipTitle" style="font-size:14.5px;">No clip selected</strong>
-                  <div id="editorClipMeta" style="font-size:12px;color:var(--text-muted);">Open a clip from Library, generate a voiceover, or upload an audio file.</div>
+                  <h1>Audio Trimmer</h1>
+                  <p>Trim start/end, remove silence, and apply studio mastering</p>
                 </div>
+                <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+                  Upload Audio
+                  <input type="file" accept="audio/*" style="display:none;" onchange="loadLocalAudioIntoEditor(this)" />
+                </label>
+              </div>
+
+              <div class="card">
+                <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px;">
+                  <div>
+                    <strong id="editorClipTitle" style="font-size:14.5px;">No clip selected</strong>
+                    <div id="editorClipMeta" style="font-size:12px;color:var(--text-muted);">Open a clip from Library, click Trim in the bottom player, or upload an audio file.</div>
+                  </div>
+                  <div class="row-wrap">
+                    <button class="btn btn-outline btn-sm" onclick="previewEditorSelection()" id="btnEditorPreview" disabled>▶ Play Selection</button>
+                    <button class="btn btn-outline btn-sm" onclick="resetTrimHandles()" id="btnEditorReset" disabled>Reset</button>
+                  </div>
+                </div>
+
+                <div id="waveEditor" class="wave-editor">
+                  <canvas id="editorCanvas"></canvas>
+                  <div id="trimMaskLeft" class="trim-mask" style="left:0;width:0;"></div>
+                  <div id="trimMaskRight" class="trim-mask" style="right:0;width:0;"></div>
+                  <div id="handleLeft" class="trim-handle" style="left:0%;" title="Drag to set start"></div>
+                  <div id="handleRight" class="trim-handle" style="left:100%;" title="Drag to set end"></div>
+                </div>
+
+                <div class="row-wrap" style="justify-content:space-between;font-size:12px;color:var(--text-muted);margin-bottom:14px;">
+                  <span>Start: <strong id="trimStartLabel">0.00s</strong></span>
+                  <span>Selection: <strong id="trimDurLabel">0.00s</strong></span>
+                  <span>End: <strong id="trimEndLabel">0.00s</strong></span>
+                </div>
+
                 <div class="row-wrap">
-                  <button class="btn btn-outline btn-sm" onclick="previewEditorSelection()" id="btnEditorPreview" disabled>▶ Play Selection</button>
-                  <button class="btn btn-outline btn-sm" onclick="resetTrimHandles()" id="btnEditorReset" disabled>Reset</button>
+                  <button id="btnApplyTrim" class="btn btn-primary btn-sm" onclick="applyEditorProcess(false)" disabled>Apply Trim &amp; Save</button>
+                  <button id="btnRemoveSilence" class="btn btn-tonal btn-sm" onclick="applyEditorProcess(true)" disabled>Auto-Remove Silence</button>
+                  <span style="font-size:12px;color:var(--text-muted);">Applies studio controls from the right panel.</span>
                 </div>
-              </div>
-
-              <div id="waveEditor" class="wave-editor">
-                <canvas id="editorCanvas"></canvas>
-                <div id="trimMaskLeft" class="trim-mask" style="left:0;width:0;"></div>
-                <div id="trimMaskRight" class="trim-mask" style="right:0;width:0;"></div>
-                <div id="handleLeft" class="trim-handle" style="left:0%;" title="Drag to set start"></div>
-                <div id="handleRight" class="trim-handle" style="left:100%;" title="Drag to set end"></div>
-              </div>
-
-              <div class="row-wrap" style="justify-content:space-between;font-size:12px;color:var(--text-muted);margin-bottom:14px;">
-                <span>Start: <strong id="trimStartLabel">0.00s</strong></span>
-                <span>Selection: <strong id="trimDurLabel">0.00s</strong></span>
-                <span>End: <strong id="trimEndLabel">0.00s</strong></span>
-              </div>
-
-              <div class="row-wrap">
-                <button id="btnApplyTrim" class="btn btn-primary btn-sm" onclick="applyEditorProcess(false)" disabled>Apply Trim &amp; Save</button>
-                <button id="btnRemoveSilence" class="btn btn-tonal btn-sm" onclick="applyEditorProcess(true)" disabled>Auto-Remove Silence</button>
-                <span style="font-size:12px;color:var(--text-muted);">Applies studio controls from the right panel.</span>
               </div>
             </div>
           </div>
@@ -416,7 +538,6 @@
           <button class="icon-btn mobile-ctrl-btn" style="display:none;width:28px;height:28px;font-size:14px;" onclick="toggleInspector()">✕</button>
         </div>
 
-        <!-- CHAT CONTROLS -->
         <div id="inspChat">
           <div class="insp-section">
             <div class="insp-title">Assistant Mode</div>
@@ -431,7 +552,7 @@
             <div class="insp-title">Model</div>
             <select id="chatModelSelect" class="select" onchange="saveUserSettings()"></select>
             <p style="font-size:11.5px;color:var(--text-muted);margin:8px 0 0;">
-              Auto switches seamlessly if a provider reaches its limit.
+              Fast hybrid fallback switches automatically if a provider hits a limit.
             </p>
           </div>
 
@@ -451,7 +572,6 @@
           </div>
         </div>
 
-        <!-- AUDIO & VOICE CONTROLS -->
         <div id="inspAudio" style="display:none;">
           <div class="insp-section">
             <div class="insp-title">Voice &amp; Emotion</div>
@@ -512,7 +632,7 @@
       </aside>
     </div>
 
-    <!-- DISMISSABLE BOTTOM AUDIO PLAYER (Hidden when no audio loaded) -->
+    <!-- DISMISSABLE BOTTOM AUDIO PLAYER -->
     <div id="bottomPlayer" class="bottom-player" role="region" aria-label="Audio player">
       <div class="player-row">
         <button id="playerPlayBtn" class="send-btn" style="width:36px;height:36px;font-size:14px;" onclick="togglePlayerPlay()" aria-label="Play or pause">▶</button>
@@ -582,7 +702,7 @@
 
         <div class="modal-section">
           <h3>Optional Personal API Keys</h3>
-          <p>Stored only in your browser for this account. Leave blank to use the server's built-in keys (`GEMINI_API_KEY`, `GEMINI_API_KEY_2`, `OPENROUTER_API_KEY`, `OPENROUTER_API_KEY_2`).</p>
+          <p>Stored only in your browser for this account. Priority: Gemini → Cloudflare Workers AI → OpenRouter. Leave blank to use server keys.</p>
           <div class="field">
             <label for="keyGem1">GEMINI_API_KEY</label>
             <input id="keyGem1" class="input" type="password" placeholder="Optional override..." />
@@ -590,6 +710,14 @@
           <div class="field">
             <label for="keyGem2">GEMINI_API_KEY_2</label>
             <input id="keyGem2" class="input" type="password" placeholder="Optional backup..." />
+          </div>
+          <div class="field">
+            <label for="keyCfAcc">CLOUDFLARE_ACCOUNT_ID</label>
+            <input id="keyCfAcc" class="input" type="text" placeholder="Optional Cloudflare Account ID..." />
+          </div>
+          <div class="field">
+            <label for="keyCfTok">CLOUDFLARE_API_TOKEN</label>
+            <input id="keyCfTok" class="input" type="password" placeholder="Optional Cloudflare API Token..." />
           </div>
           <div class="field">
             <label for="keyOr1">OPENROUTER_API_KEY</label>
@@ -618,6 +746,49 @@
     </div>
   </div>
 
+  <!-- VIDEO DRAFTS MODAL -->
+  <div id="veDraftsModal" class="modal-backdrop" onclick="if(event.target===this) veCloseDrafts()">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h2>Video Drafts</h2>
+        <button class="icon-btn" onclick="veCloseDrafts()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="row-wrap" style="justify-content:space-between;">
+          <span style="font-size:12.5px;color:var(--text-muted);">Saved privately in your browser</span>
+          <button class="btn btn-primary btn-xs" onclick="veNewProject(); veCloseDrafts();">+ New Project</button>
+        </div>
+        <div id="veDraftsList"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIDEO EXPORT MODAL -->
+  <div id="veExportModal" class="modal-backdrop" onclick="if(event.target===this) veCloseExportModal()">
+    <div class="modal" role="dialog" aria-modal="true" style="max-width:440px;">
+      <div class="modal-head">
+        <h2>Export Video</h2>
+        <button class="icon-btn" onclick="veCloseExportModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label for="veExportRes">Resolution (30 fps)</label>
+          <select id="veExportRes" class="select">
+            <option value="720">720p HD (Fast &amp; Smooth)</option>
+            <option value="1080">1080p Full HD</option>
+          </select>
+        </div>
+        <div id="veExportProgressWrap" style="display:none;">
+          <div id="veExportStatus" style="font-size:12.5px;font-weight:600;color:var(--accent-text);margin-bottom:6px;">Rendering...</div>
+          <div class="progress-bar-bg" style="width:100%;height:8px;"><div id="veExportFill" class="progress-bar-fill"></div></div>
+        </div>
+        <button id="veStartExportBtn" class="btn btn-primary" onclick="veStartExport()" style="width:100%;">Start Client-Side Export</button>
+        <p style="font-size:11.5px;color:var(--text-muted);margin:0;">Rendered 100% locally using HTML5 Canvas + Web Audio API + MediaRecorder (zero server load).</p>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
+  <script src="/static/video-editor.js"></script>
 </body>
 </html>

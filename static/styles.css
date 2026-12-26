@@ -1441,3 +1441,299 @@ input[type="range"].m3-range {
   .player-actions { margin-left: auto; }
   .msg-bubble { max-width: 96%; }
 }
+
+/* ============================================================
+ * HYBRID VIDEO EDITOR (INSHOT-STYLE MATERIAL LIGHT)
+ * ============================================================ */
+.editor-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.editor-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.seg-group {
+  display: inline-flex;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  padding: 2px;
+  gap: 2px;
+}
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+.seg-btn.active {
+  background: var(--surface-card);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm);
+}
+
+.ve-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--bg);
+}
+.ve-ai-panel {
+  padding: 10px 14px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid rgba(26, 115, 232, 0.22);
+  flex-shrink: 0;
+}
+.ve-stage {
+  flex: 1;
+  min-height: 240px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  overflow: hidden;
+  padding: 10px;
+  touch-action: none;
+}
+#veCanvas {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  background: #111111;
+  cursor: grab;
+  touch-action: none;
+}
+#veCanvas:active { cursor: grabbing; }
+.ve-empty-overlay {
+  position: absolute;
+  inset: 14px;
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 16px;
+}
+
+.ve-transport {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+.ve-timecode {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 108px;
+}
+
+.ve-timeline-wrap {
+  padding: 8px 12px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.ve-timeline {
+  position: relative;
+  min-width: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.ve-playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent);
+  z-index: 10;
+  pointer-events: none;
+}
+.ve-playhead::before {
+  content: '';
+  position: absolute;
+  top: -3px;
+  left: -5px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.ve-track {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+}
+.ve-track-lbl {
+  width: 58px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+.ve-track-lane {
+  flex: 1;
+  position: relative;
+  height: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.ve-clip-block {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  border: 1.5px solid transparent;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+.ve-clip-block.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(26, 115, 232, 0.22);
+}
+.ve-clip-block.overlay {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+.ve-clip-block.audio {
+  background: var(--green-soft);
+  color: var(--green);
+}
+.ve-clip-block img.ve-thumb {
+  height: 100%;
+  width: 24px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.ve-tool-drawer {
+  padding: 10px 14px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  max-height: 205px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.ve-tool-drawer h4 {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.ve-toolbar {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 8px 10px;
+  background: var(--surface-card);
+  border-top: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  -webkit-overflow-scrolling: touch;
+}
+.ve-toolbar::-webkit-scrollbar { height: 4px; }
+.ve-toolbar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 99px; }
+.ve-tbtn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-width: 60px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s, color 0.14s;
+}
+.ve-tbtn span { font-size: 16px; line-height: 1.1; }
+.ve-tbtn:hover, .ve-tbtn.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ve-draft-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-card);
+  margin-bottom: 8px;
+}
+.ve-draft-thumb {
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+@media (max-width: 767px) {
+  .ve-toolbar {
+    padding-bottom: calc(var(--bottom-nav-h) + 8px);
+  }
+  .has-player .ve-toolbar {
+    padding-bottom: calc(var(--bottom-nav-h) + 114px);
+  }
+  .ve-stage { min-height: 160px; }
+  .editor-topbar { padding: 6px 10px; }
+}

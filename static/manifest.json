@@ -1,7 +1,7 @@
 {
-  "name": "AI Voice Studio",
-  "short_name": "Voice Studio",
-  "description": "Clean AI chat, 339 natural voices, one-click video scripts, and studio audio editor.",
+  "name": "Kaushik_AI_Studio",
+  "short_name": "Kaushik AI",
+  "description": "Kaushik_AI_Studio — Clean AI chat, 339 natural voices, video script generator, audio trimmer, and InShot-style hybrid video editor.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#FFFFFF",

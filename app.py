@@ -13,16 +13,16 @@ import sqlite3
 import hashlib
 import secrets
 import asyncio
+import logging
 import tempfile
 import threading
 import subprocess
 from typing import Optional, List, Dict, Any, Tuple
-from xml.sax.saxutils import escape as xml_escape
 
 import psutil
 import requests
 import uvicorn
-from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form, Query, Request
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form, Request
 from fastapi.responses import HTMLResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -40,6 +40,19 @@ try:
 except Exception:
     HAS_PYPDF = False
 
+# ================= LOGGING =================
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
+log = logging.getLogger("Kaushik_AI_Studio")
+
+# ================= BRANDING & SYSTEM RULES =================
+APP_NAME = "Kaushik_AI_Studio"
+CREATOR_PROMPT_RULE = (
+    "Act as a normal, helpful AI assistant. Do NOT randomly mention your creator or developer in regular answers. "
+    "ONLY if the user explicitly asks who built/created this website or app, reply that this web app "
+    "(Kaushik_AI_Studio) was built by Kaushik Raj. If asked specifically about the underlying AI model/API, "
+    "answer that accurately."
+)
+
 # ================= PATHS & BUNDLED FFMPEG =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
@@ -56,7 +69,9 @@ if not FFMPEG_EXE:
         FFMPEG_EXE = None
 HAS_FFMPEG = bool(FFMPEG_EXE and os.path.exists(FFMPEG_EXE))
 
-HASH_METHOD = "pbkdf2:sha256:260000"  # low RAM, secure, safe for 512MB Render Free tier
+HASH_METHOD = "pbkdf2:sha256:260000"  # low RAM, safe for 512MB Render Free tier
+KEY_COOLDOWN_SEC = 300  # 5-minute in-memory cooldown on 429/401/error
+AI_REQ_TIMEOUT_SEC = 9  # fast failover so chat never stalls
 
 # ================= CONSTANTS: VOICES, EMOTIONS, PERSONAS, MODELS =================
 GEMINI_VOICES_META = [
@@ -186,7 +201,6 @@ PERSONAS: List[Dict[str, str]] = [
         "id": "general",
         "label": "General Assistant",
         "prompt": (
-            "You are a smart, friendly, general-purpose AI assistant similar to Google Gemini. "
             "Respond naturally in the user's language (Hindi, Hinglish, or English). "
             "Be accurate, helpful, concise yet thorough, and format answers cleanly with Markdown when helpful."
         ),
@@ -220,10 +234,12 @@ PERSONAS: List[Dict[str, str]] = [
 PERSONAS_MAP = {p["id"]: p for p in PERSONAS}
 
 CHAT_MODELS = [
-    {"id": "auto", "label": "Auto (Smart Fallback)", "provider": "auto"},
+    {"id": "auto", "label": "Auto (Gemini → Cloudflare → OpenRouter)", "provider": "auto"},
     {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "gemini"},
     {"id": "gemini-2.5-flash-lite", "label": "Gemini 2.5 Flash Lite", "provider": "gemini"},
     {"id": "gemini-2.0-flash", "label": "Gemini 2.0 Flash", "provider": "gemini"},
+    {"id": "@cf/meta/llama-3.1-8b-instruct", "label": "Cloudflare Llama 3.1 8B (Fast Free)", "provider": "cloudflare"},
+    {"id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "label": "Cloudflare Llama 3.3 70B Fast", "provider": "cloudflare"},
     {"id": "openrouter/free", "label": "OpenRouter Auto Free", "provider": "openrouter"},
     {"id": "meta-llama/llama-3.3-70b-instruct:free", "label": "Llama 3.3 70B (Free)", "provider": "openrouter"},
     {"id": "google/gemma-3-27b-it:free", "label": "Gemma 3 27B (Free)", "provider": "openrouter"},
@@ -231,13 +247,16 @@ CHAT_MODELS = [
 ]
 
 GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+CLOUDFLARE_TEXT_FALLBACKS = [
+    "@cf/meta/llama-3.1-8b-instruct",
+    "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+]
 OPENROUTER_FALLBACKS = [
     "openrouter/free",
     "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
     "deepseek/deepseek-chat-v3-0324:free",
 ]
-
 
 # ================= SQLITE AUTH & TOKEN HELPERS =================
 _DB_LOCK = threading.Lock()
@@ -279,7 +298,7 @@ init_db()
 def _load_or_create_token_secret() -> bytes:
     env_sec = (os.environ.get("SECRET_KEY") or os.environ.get("STUDIO_PASSWORD") or "").strip()
     if env_sec:
-        return hashlib.sha256(f"avs_v7:{env_sec}".encode("utf-8")).digest()
+        return hashlib.sha256(f"kaushik_ai_studio:{env_sec}".encode("utf-8")).digest()
     with _DB_LOCK:
         conn = get_db()
         try:
@@ -363,7 +382,7 @@ def require_user(
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-# ================= MULTI-KEY AUTO-ROTATION POOL =================
+# ================= HYBRID MULTI-KEY AUTO-ROTATION POOL =================
 def _mask_key(k: str) -> str:
     k = (k or "").strip()
     if len(k) <= 10:
@@ -375,17 +394,18 @@ def _parse_retry_after(resp) -> int:
     try:
         ra = resp.headers.get("Retry-After", "").strip()
         if ra.isdigit():
-            return max(15, min(180, int(ra)))
+            return max(KEY_COOLDOWN_SEC, min(900, int(ra)))
     except Exception:
         pass
-    return 60
+    return KEY_COOLDOWN_SEC
 
 
 class KeyEntry:
-    def __init__(self, key: str, label: str, source: str):
+    def __init__(self, key: str, label: str, source: str, extra: Optional[str] = None):
         self.key = key
         self.label = label
         self.source = source
+        self.extra = extra or ""  # used for Cloudflare account_id
         self.cooldown_until = 0.0
         self.success_count = 0
         self.fail_count = 0
@@ -405,21 +425,26 @@ class KeyEntry:
         self.last_status = "ok"
         self.last_error = ""
 
-    def mark_error(self, msg: str, status_code: Optional[int] = None, cooldown_sec: int = 0):
+    def mark_error(self, msg: str, status_code: Optional[int] = None, cooldown_sec: int = KEY_COOLDOWN_SEC):
         self.fail_count += 1
         self.last_error = (msg or "")[:160]
-        is_rl = status_code == 429 or "429" in self.last_error or "quota" in self.last_error.lower() or "resource_exhausted" in self.last_error.lower()
+        is_rl = (
+            status_code == 429
+            or "429" in self.last_error
+            or "quota" in self.last_error.lower()
+            or "resource_exhausted" in self.last_error.lower()
+        )
+        cd = max(KEY_COOLDOWN_SEC, cooldown_sec or KEY_COOLDOWN_SEC)
         if is_rl:
             self.rate_limit_count += 1
             self.last_status = "rate_limited"
-            self.cooldown_until = time.time() + (cooldown_sec or 60)
+            self.cooldown_until = time.time() + cd
         elif status_code in (401, 403):
             self.last_status = "auth_error"
-            self.cooldown_until = time.time() + (cooldown_sec or 300)
+            self.cooldown_until = time.time() + cd
         else:
             self.last_status = "error"
-            if cooldown_sec > 0:
-                self.cooldown_until = time.time() + cooldown_sec
+            self.cooldown_until = time.time() + cd
 
     def to_public(self) -> Dict[str, Any]:
         cd = self.cooldown_left()
@@ -439,9 +464,11 @@ class KeyPoolManager:
     def __init__(self):
         self._lock = threading.Lock()
         self.gemini: List[KeyEntry] = []
+        self.cloudflare: List[KeyEntry] = []
         self.openrouter: List[KeyEntry] = []
-        self._gem_idx = 0
-        self._or_idx = 0
+        self._idx = {"gemini": 0, "cloudflare": 0, "openrouter": 0}
+        # Shared cooldown cache by key hash so even per-user keys remember 5-min cooldown in memory
+        self._cooldown_cache: Dict[str, float] = {}
         self.load_from_env()
 
     def load_from_env(self):
@@ -453,9 +480,14 @@ class KeyPoolManager:
             "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2",
             "OPENROUTER_API_KEY_3", "OPENROUTER_API_KEYS",
         ]
+        cf_acc = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        cf_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
         with self._lock:
             self.gemini = self._collect(gem_vars, "Gemini Key")
             self.openrouter = self._collect(or_vars, "OpenRouter Key")
+            self.cloudflare = []
+            if cf_acc and cf_tok:
+                self.cloudflare.append(KeyEntry(key=cf_tok, label="Cloudflare AI", source="server", extra=cf_acc))
 
     def _collect(self, names: List[str], friendly_prefix: str) -> List[KeyEntry]:
         out, seen = [], set()
@@ -473,44 +505,91 @@ class KeyPoolManager:
                 idx += 1
         return out
 
-    def _ordered(self, pool: List[KeyEntry], start_idx: int) -> List[KeyEntry]:
-        n = len(pool)
-        if not n:
-            return []
-        rotated = [pool[(start_idx + i) % n] for i in range(n)]
-        healthy = [e for e in rotated if not e.is_cooling()]
-        cooling = sorted([e for e in rotated if e.is_cooling()], key=lambda x: x.cooldown_until)
-        return healthy + cooling
+    def _key_hash(self, provider: str, key: str, extra: str = "") -> str:
+        return hashlib.sha256(f"{provider}:{extra}:{key}".encode("utf-8")).hexdigest()[:20]
 
-    def get_candidates(self, provider: str, user_keys: Optional[List[str]] = None) -> List[KeyEntry]:
-        custom_entries = []
-        seen = set()
-        for i, uk in enumerate(user_keys or [], 1):
-            k = (uk or "").strip()
-            if k and k not in seen:
-                seen.add(k)
-                custom_entries.append(KeyEntry(key=k, label=f"Your {provider.title()} Key {i}", source="user"))
+    def _is_cached_cooling(self, provider: str, entry: KeyEntry) -> bool:
+        if entry.is_cooling():
+            return True
+        kh = self._key_hash(provider, entry.key, entry.extra)
         with self._lock:
-            pool = self._ordered(self.gemini, self._gem_idx) if provider == "gemini" else self._ordered(self.openrouter, self._or_idx)
-        server_entries = [e for e in pool if e.key not in seen]
-        return custom_entries + server_entries
+            until = self._cooldown_cache.get(kh, 0.0)
+            if time.time() < until:
+                entry.cooldown_until = until
+                return True
+            if kh in self._cooldown_cache:
+                self._cooldown_cache.pop(kh, None)
+        return False
+
+    def mark_entry_error(self, provider: str, entry: KeyEntry, msg: str, status_code: Optional[int] = None, cooldown_sec: int = KEY_COOLDOWN_SEC):
+        entry.mark_error(msg, status_code=status_code, cooldown_sec=cooldown_sec)
+        kh = self._key_hash(provider, entry.key, entry.extra)
+        with self._lock:
+            self._cooldown_cache[kh] = entry.cooldown_until
+        log.warning("Key cooldown [%s / %s] %ds: %s", provider, entry.label, entry.cooldown_left(), msg[:110])
+
+    def mark_entry_success(self, provider: str, entry: KeyEntry):
+        entry.mark_success()
+        kh = self._key_hash(provider, entry.key, entry.extra)
+        with self._lock:
+            self._cooldown_cache.pop(kh, None)
+        self.advance(provider, entry)
+
+    def _pool(self, provider: str) -> List[KeyEntry]:
+        if provider == "gemini":
+            return self.gemini
+        if provider == "cloudflare":
+            return self.cloudflare
+        return self.openrouter
+
+    def get_candidates(
+        self,
+        provider: str,
+        user_keys: Optional[List[str]] = None,
+        user_cf: Optional[Tuple[str, str]] = None,
+        skip_cooling: bool = True,
+    ) -> List[KeyEntry]:
+        custom_entries: List[KeyEntry] = []
+        seen = set()
+        if provider == "cloudflare":
+            if user_cf and user_cf[0] and user_cf[1]:
+                custom_entries.append(KeyEntry(key=user_cf[1], label="Your Cloudflare AI", source="user", extra=user_cf[0]))
+                seen.add(user_cf[1])
+        else:
+            for i, uk in enumerate(user_keys or [], 1):
+                k = (uk or "").strip()
+                if k and k not in seen:
+                    seen.add(k)
+                    custom_entries.append(KeyEntry(key=k, label=f"Your {provider.title()} Key {i}", source="user"))
+
+        with self._lock:
+            pool = self._pool(provider)
+            start_idx = self._idx.get(provider, 0)
+            n = len(pool)
+            rotated = [pool[(start_idx + i) % n] for i in range(n)] if n else []
+
+        combined = custom_entries + [e for e in rotated if e.key not in seen]
+        healthy = [e for e in combined if not self._is_cached_cooling(provider, e)]
+        if healthy:
+            return healthy
+        if skip_cooling:
+            return []  # fast jump to next provider instead of stalling on cooled-down keys!
+        return sorted(combined, key=lambda x: x.cooldown_until)
 
     def advance(self, provider: str, entry: KeyEntry):
         if entry.source != "server":
             return
         with self._lock:
-            pool = self.gemini if provider == "gemini" else self.openrouter
+            pool = self._pool(provider)
             for i, e in enumerate(pool):
                 if e is entry:
-                    if provider == "gemini":
-                        self._gem_idx = (i + 1) % max(1, len(pool))
-                    else:
-                        self._or_idx = (i + 1) % max(1, len(pool))
+                    self._idx[provider] = (i + 1) % max(1, len(pool))
                     break
 
     def reset_cooldowns(self):
         with self._lock:
-            for e in self.gemini + self.openrouter:
+            self._cooldown_cache.clear()
+            for e in self.gemini + self.cloudflare + self.openrouter:
                 e.cooldown_until = 0.0
                 if e.last_status in ("rate_limited", "error", "auth_error"):
                     e.last_status = "ready"
@@ -519,12 +598,16 @@ class KeyPoolManager:
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
             g = [e.to_public() for e in self.gemini]
+            c = [e.to_public() for e in self.cloudflare]
             o = [e.to_public() for e in self.openrouter]
             return {
                 "gemini": g,
+                "cloudflare": c,
                 "openrouter": o,
                 "gemini_total": len(g),
                 "gemini_healthy": sum(1 for x in g if x["state"] != "cooldown"),
+                "cloudflare_total": len(c),
+                "cloudflare_healthy": sum(1 for x in c if x["state"] != "cooldown"),
                 "openrouter_total": len(o),
                 "openrouter_healthy": sum(1 for x in o if x["state"] != "cooldown"),
             }
@@ -533,7 +616,7 @@ class KeyPoolManager:
 KEY_POOL = KeyPoolManager()
 
 
-def extract_user_keys(request: Request) -> Dict[str, List[str]]:
+def extract_user_keys(request: Request) -> Dict[str, Any]:
     gem = [
         (request.headers.get("x-user-gemini-key") or "").strip(),
         (request.headers.get("x-user-gemini-key-2") or "").strip(),
@@ -542,9 +625,12 @@ def extract_user_keys(request: Request) -> Dict[str, List[str]]:
         (request.headers.get("x-user-openrouter-key") or "").strip(),
         (request.headers.get("x-user-openrouter-key-2") or "").strip(),
     ]
+    cf_acc = (request.headers.get("x-user-cf-account-id") or "").strip()
+    cf_tok = (request.headers.get("x-user-cf-api-token") or "").strip()
     return {
         "gemini": [k for k in gem if k],
         "openrouter": [k for k in orr if k],
+        "cloudflare": (cf_acc, cf_tok) if (cf_acc and cf_tok) else None,
     }
 
 
@@ -632,7 +718,6 @@ def preload_neural_voices():
         for sn, loc, gen in FALLBACK_NEURAL_VOICES:
             entries.append(_build_neural_entry(sn, loc, gen))
 
-    # Prioritize Hindi -> Multilingual -> English (IN) -> English -> Indian -> Global
     def _rank(e: Dict[str, str]):
         loc = e["locale"].lower()
         if loc.startswith("hi-in"):
@@ -652,6 +737,40 @@ def preload_neural_voices():
 
 
 preload_neural_voices()
+
+NEURAL_VOICE_IDS = {v["id"] for v in NEURAL_VOICES_META}
+GEMINI_VOICE_IDS = {v["id"] for v in GEMINI_VOICE_ENTRIES}
+
+
+def _resolve_strict_voice(voice_id: str, provider: str) -> Tuple[str, str]:
+    """Never silently fall back to a default female/male voice — always use the exact selected voice."""
+    raw = (voice_id or "").strip()
+    prov = (provider or "").strip().lower()
+    if "::" in raw:
+        maybe_p, maybe_v = raw.split("::", 1)
+        if maybe_p.lower() in ("neural", "gemini"):
+            prov = maybe_p.lower()
+            raw = maybe_v.strip()
+    if "|" in raw:
+        raw = raw.split("|", 1)[0].strip()
+    if "—" in raw:
+        raw = raw.split("—", 1)[0].strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="No voice selected. Please select a voice first.")
+    if prov not in ("neural", "gemini"):
+        prov = "gemini" if raw in GEMINI_VOICE_IDS else "neural"
+    if prov == "gemini" and raw not in GEMINI_VOICE_IDS:
+        # Allow case-insensitive match for Gemini voice name
+        found = next((v["id"] for v in GEMINI_VOICE_ENTRIES if v["id"].lower() == raw.lower()), None)
+        if not found:
+            raise HTTPException(status_code=400, detail=f"Unknown Gemini voice '{raw}'.")
+        raw = found
+    elif prov == "neural" and NEURAL_VOICE_IDS and raw not in NEURAL_VOICE_IDS:
+        found = next((v["id"] for v in NEURAL_VOICES_META if v["id"].lower() == raw.lower()), None)
+        if not found:
+            raise HTTPException(status_code=400, detail=f"Unknown Neural voice '{raw}'.")
+        raw = found
+    return prov, raw
 
 
 # ================= TEXT CHUNKING & AUDIO DSP (FFMPEG) =================
@@ -699,7 +818,6 @@ def split_text_smart(text: str, max_len: int = 210) -> List[str]:
             if buf:
                 chunks.append(buf)
 
-    # Merge tiny trailing fragments (<25 chars) into adjacent chunk for smoother prosody
     merged: List[str] = []
     for ch in chunks:
         if merged and len(ch) < 25 and len(merged[-1]) + len(ch) + 1 <= max_len + 40:
@@ -725,11 +843,9 @@ def _build_atempo_chain(speed: float) -> List[str]:
 
 
 def _build_pitch_chain(pitch_hz: float, sr: int = 24000) -> List[str]:
-    """Shift pitch smoothly while preserving duration using asetrate + aresample + atempo."""
     p = max(-120.0, min(120.0, float(pitch_hz or 0.0)))
     if abs(p) < 1.0:
         return []
-    # Map +/-120 Hz roughly to +/-0.35 octave (pleasant natural voice shift range)
     factor = 2.0 ** (p / 240.0)
     factor = max(0.65, min(1.45, factor))
     inv = 1.0 / factor
@@ -741,7 +857,6 @@ def _build_pitch_chain(pitch_hz: float, sr: int = 24000) -> List[str]:
 def _probe_audio_duration(path: str) -> float:
     if not path or not os.path.exists(path):
         return 0.0
-    # Fast stdlib check for WAV
     if path.lower().endswith(".wav"):
         try:
             with wave.open(path, "rb") as wf:
@@ -828,12 +943,16 @@ def ffmpeg_convert_and_master(
         return _probe_audio_duration(dst_path)
 
     sr = 24000
-    cmd = [FFMPEG_EXE, "-y"]
+    cmd = [FFMPEG_EXE, "-y", "-i", src_path]
+
+    # Use output-side accurate trimming (-ss / -to after -i) so MP3/VBR trims are sample-accurate
+    trim_args: List[str] = []
     if start_sec is not None and start_sec > 0.01:
-        cmd.extend(["-ss", f"{start_sec:.3f}"])
+        trim_args.extend(["-ss", f"{start_sec:.3f}"])
     if end_sec is not None and end_sec > 0.05 and (start_sec is None or end_sec > start_sec + 0.05):
-        cmd.extend(["-to", f"{end_sec:.3f}"])
-    cmd.extend(["-i", src_path])
+        trim_args.extend(["-to", f"{end_sec:.3f}"])
+
+    cmd.extend(trim_args)
 
     filters = build_mastering_filters(
         mastering or {},
@@ -853,8 +972,8 @@ def ffmpeg_convert_and_master(
 
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     if r.returncode != 0 or not os.path.exists(dst_path) or os.path.getsize(dst_path) < 128:
-        # Retry cleanly without optional filters if a filter (e.g. afftdn/silenceremove) rejected input
-        fb = [FFMPEG_EXE, "-y", "-i", src_path, "-ar", str(sr), "-ac", "1"]
+        log.warning("ffmpeg filter pass failed, retrying with trim only: %s", (r.stderr or b"")[-250:])
+        fb = [FFMPEG_EXE, "-y", "-i", src_path] + trim_args + ["-ar", str(sr), "-ac", "1"]
         fb.extend(["-c:a", "pcm_s16le", dst_path] if fmt == "wav" else ["-b:a", "160k", dst_path])
         subprocess.run(fb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
     return _probe_audio_duration(dst_path)
@@ -914,12 +1033,21 @@ def ffmpeg_concat_chunks(
     return r.returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 100
 
 
-# ================= AI PROVIDERS (CHAT, MULTIMODAL, SHORTS, TTS) =================
+# ================= HYBRID AI ROUTER (GEMINI -> CLOUDFLARE -> OPENROUTER) =================
 def _safe_json(resp) -> dict:
     try:
         return resp.json()
     except Exception:
         return {}
+
+
+def _build_full_system_prompt(role_prompt: str = "", extra_prompt: str = "") -> str:
+    parts = [CREATOR_PROMPT_RULE]
+    if (role_prompt or "").strip():
+        parts.append(role_prompt.strip())
+    if (extra_prompt or "").strip():
+        parts.append(extra_prompt.strip())
+    return "\n\n".join(parts)
 
 
 def _normalize_gemini_contents(
@@ -940,7 +1068,6 @@ def _normalize_gemini_contents(
     if not contents or contents[0]["role"] != "user":
         contents.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
     if image_b64:
-        # Attach image to last user turn
         for c in reversed(contents):
             if c["role"] == "user":
                 c["parts"].append({
@@ -951,6 +1078,40 @@ def _normalize_gemini_contents(
                 })
                 break
     return contents
+
+
+def _openai_style_messages(
+    messages: List[Dict[str, str]],
+    system_prompt: str = "",
+    with_sys: bool = True,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
+) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    if with_sys and system_prompt.strip():
+        out.append({"role": "system", "content": system_prompt.strip()})
+    last_user_idx = -1
+    for m in messages:
+        role = m.get("role", "user")
+        if role not in ("user", "assistant", "system"):
+            role = "user"
+        content = (m.get("content") or "").strip()
+        if content:
+            out.append({"role": role, "content": content})
+            if role == "user":
+                last_user_idx = len(out) - 1
+    if not with_sys and system_prompt.strip() and out:
+        for item in out:
+            if item["role"] == "user":
+                item["content"] = f"Instructions:\n{system_prompt.strip()}\n\n{item['content']}"
+                break
+    if image_b64 and last_user_idx >= 0:
+        txt = out[last_user_idx]["content"]
+        out[last_user_idx]["content"] = [
+            {"type": "text", "text": txt},
+            {"type": "image_url", "image_url": {"url": f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"}},
+        ]
+    return out
 
 
 def call_gemini_text(
@@ -975,7 +1136,7 @@ def call_gemini_text(
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
-    r = requests.post(url, json=payload, timeout=30)
+    r = requests.post(url, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
     data = _safe_json(r)
     if r.status_code != 200:
         msg = data.get("error", {}).get("message") or (r.text or "")[:200]
@@ -985,13 +1146,53 @@ def call_gemini_text(
         raise err
     cands = data.get("candidates") or []
     if not cands:
-        raise RuntimeError("Empty response from AI provider")
+        raise RuntimeError("Empty response from Gemini")
     parts = (cands[0].get("content") or {}).get("parts") or []
     texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
     out = "\n".join(texts).strip()
     if not out:
-        raise RuntimeError("Empty text response from AI provider")
+        raise RuntimeError("Empty text response from Gemini")
     return out
+
+
+def call_cloudflare_text(
+    account_id: str,
+    api_token: str,
+    model_id: str,
+    messages: List[Dict[str, str]],
+    system_prompt: str = "",
+    temperature: float = 0.75,
+    max_tokens: int = 2048,
+) -> Tuple[str, str]:
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_token}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model_id,
+        "messages": _openai_style_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    data = _safe_json(r)
+    if r.status_code != 200:
+        errs = data.get("errors") or []
+        msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or data.get("error", {}).get("message") or (r.text or "")[:200]
+        err = RuntimeError(f"HTTP {r.status_code}: {msg}")
+        err.status_code = r.status_code  # type: ignore[attr-defined]
+        err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
+        raise err
+    choices = data.get("choices") or (data.get("result") or {}).get("choices") or []
+    if choices:
+        content = ((choices[0].get("message") or {}).get("content") or "").strip()
+        if content:
+            return content, data.get("model") or model_id
+    resp_txt = ((data.get("result") or {}).get("response") or "").strip()
+    if resp_txt:
+        return resp_txt, model_id
+    raise RuntimeError("Empty content returned from Cloudflare Workers AI")
 
 
 def call_openrouter_text(
@@ -1009,49 +1210,21 @@ def call_openrouter_text(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "HTTP-Referer": "https://ai-voice-studio.onrender.com",
-        "X-Title": "AI Voice Studio",
+        "X-Title": APP_NAME,
     }
-
-    def _build(with_sys: bool):
-        out: List[Dict[str, Any]] = []
-        if with_sys and system_prompt.strip():
-            out.append({"role": "system", "content": system_prompt.strip()})
-        last_user_idx = -1
-        for m in messages:
-            role = m.get("role", "user")
-            if role not in ("user", "assistant", "system"):
-                role = "user"
-            content = (m.get("content") or "").strip()
-            if content:
-                out.append({"role": role, "content": content})
-                if role == "user":
-                    last_user_idx = len(out) - 1
-        if not with_sys and system_prompt.strip() and out:
-            for item in out:
-                if item["role"] == "user":
-                    item["content"] = f"Instructions:\n{system_prompt.strip()}\n\n{item['content']}"
-                    break
-        if image_b64 and last_user_idx >= 0:
-            txt = out[last_user_idx]["content"]
-            out[last_user_idx]["content"] = [
-                {"type": "text", "text": txt},
-                {"type": "image_url", "image_url": {"url": f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"}},
-            ]
-        return out
-
     payload = {
         "model": model_id,
-        "messages": _build(with_sys=True),
+        "messages": _openai_style_messages(messages, system_prompt=system_prompt, with_sys=True, image_b64=image_b64, image_mime=image_mime),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=30)
+    r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
     data = _safe_json(r)
     if r.status_code == 400 and system_prompt.strip():
         et = (data.get("error", {}).get("message") or r.text or "").lower()
         if "system" in et or "developer" in et:
-            payload["messages"] = _build(with_sys=False)
-            r = requests.post(url, headers=headers, json=payload, timeout=30)
+            payload["messages"] = _openai_style_messages(messages, system_prompt=system_prompt, with_sys=False, image_b64=image_b64, image_mime=image_mime)
+            r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
             data = _safe_json(r)
 
     if r.status_code != 200:
@@ -1073,55 +1246,84 @@ def route_ai_text(
     messages: List[Dict[str, str]],
     system_prompt: str = "",
     selected_model: str = "auto",
-    user_keys: Optional[Dict[str, List[str]]] = None,
+    user_keys: Optional[Dict[str, Any]] = None,
     image_b64: str = "",
     image_mime: str = "image/jpeg",
     temperature: float = 0.75,
     max_tokens: int = 2048,
     json_mode: bool = False,
 ) -> Dict[str, Any]:
-    """Routes across Gemini Key 1 -> Key 2 -> OpenRouter Key 1 -> Key 2 with automatic 429/error fallback."""
+    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI -> OpenRouter."""
     sel = (selected_model or "auto").strip()
-    ukeys = user_keys or {"gemini": [], "openrouter": []}
+    ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
+
+    # Always guarantee creator attribution rule is present on ALL providers
+    full_sys = system_prompt.strip()
+    if CREATOR_PROMPT_RULE not in full_sys:
+        full_sys = _build_full_system_prompt(full_sys)
 
     if sel != "auto" and sel.startswith("gemini-"):
-        order = ["gemini", "openrouter"]
+        order = ["gemini", "cloudflare", "openrouter"]
         gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:1]
+        cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_FALLBACKS[:2]
-    elif sel != "auto" and ("/" in sel):
-        order = ["openrouter", "gemini"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:2]
+    elif sel != "auto" and sel.startswith("@cf/"):
+        order = ["cloudflare", "gemini", "openrouter"]
+        gem_models = GEMINI_TEXT_FALLBACKS[:1]
+        cf_models = [sel] + [m for m in CLOUDFLARE_TEXT_FALLBACKS if m != sel][:1]
+        or_models = OPENROUTER_FALLBACKS[:2]
+    elif sel != "auto" and "/" in sel:
+        order = ["openrouter", "gemini", "cloudflare"]
+        gem_models = GEMINI_TEXT_FALLBACKS[:1]
+        cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = [sel] + [m for m in OPENROUTER_FALLBACKS if m != sel][:1]
     else:
-        order = ["gemini", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:2]
+        order = ["gemini", "cloudflare", "openrouter"]
+        gem_models = GEMINI_TEXT_FALLBACKS[:1]  # fast jump to next key/provider if primary fails
+        cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_FALLBACKS[:2]
 
     attempts: List[str] = []
-    for prov in order:
-        cands = KEY_POOL.get_candidates(prov, user_keys=ukeys.get(prov))
+
+    def _try_provider(prov: str, skip_cooling: bool) -> Optional[Dict[str, Any]]:
+        cands = KEY_POOL.get_candidates(
+            prov,
+            user_keys=ukeys.get(prov) if prov != "cloudflare" else None,
+            user_cf=ukeys.get("cloudflare") if prov == "cloudflare" else None,
+            skip_cooling=skip_cooling,
+        )
         if not cands:
-            attempts.append(f"{prov}: not configured")
-            continue
+            attempts.append(f"{prov}: unavailable/cooling")
+            return None
+        models = gem_models if prov == "gemini" else (cf_models if prov == "cloudflare" else or_models)
         for entry in cands:
-            models = gem_models if prov == "gemini" else or_models
+            # Skip Cloudflare for image attachments since llama text models don't handle image inlineData
+            if prov == "cloudflare" and image_b64:
+                attempts.append(f"{entry.label}: skipped for image input")
+                continue
             for mod in models:
                 try:
+                    t0 = time.time()
                     if prov == "gemini":
                         text = call_gemini_text(
-                            entry.key, mod, messages, system_prompt=system_prompt,
+                            entry.key, mod, messages, system_prompt=full_sys,
                             image_b64=image_b64, image_mime=image_mime,
                             temperature=temperature, max_tokens=max_tokens, json_mode=json_mode,
                         )
                         actual_model = mod
+                    elif prov == "cloudflare":
+                        text, actual_model = call_cloudflare_text(
+                            entry.extra, entry.key, mod, messages, system_prompt=full_sys,
+                            temperature=temperature, max_tokens=max_tokens,
+                        )
                     else:
                         text, actual_model = call_openrouter_text(
-                            entry.key, mod, messages, system_prompt=system_prompt,
+                            entry.key, mod, messages, system_prompt=full_sys,
                             image_b64=image_b64, image_mime=image_mime,
                             temperature=temperature, max_tokens=max_tokens,
                         )
-                    entry.mark_success()
-                    KEY_POOL.advance(prov, entry)
+                    KEY_POOL.mark_entry_success(prov, entry)
+                    log.info("[AI] %s (%s) ok in %.2fs", prov, actual_model, time.time() - t0)
                     return {
                         "text": text,
                         "provider": prov,
@@ -1131,18 +1333,28 @@ def route_ai_text(
                     }
                 except Exception as e:
                     sc = getattr(e, "status_code", None)
-                    ra = getattr(e, "retry_after", 60)
+                    ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
                     msg = str(e)
                     attempts.append(f"{entry.label} ({mod}): {msg[:80]}")
-                    if sc in (429, 401, 402, 403):
-                        entry.mark_error(msg, status_code=sc, cooldown_sec=ra if sc == 429 else 300)
-                        break
-                    if sc == 404:
-                        continue
-                    entry.mark_error(msg, status_code=sc, cooldown_sec=15)
-                    break
+                    KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
+                    break  # immediately rotate to next key/provider for fast chat
+        return None
 
-    raise RuntimeError("AI service temporarily unavailable — please check your API keys in Settings or try again shortly.")
+    # Pass 1: try only healthy (non-cooldown) keys in priority order
+    for prov in order:
+        hit = _try_provider(prov, skip_cooling=True)
+        if hit:
+            return hit
+
+    # Pass 2: if everything was on cooldown, make one quick attempt on least-recently-cooled key
+    for prov in order:
+        hit = _try_provider(prov, skip_cooling=False)
+        if hit:
+            return hit
+
+    raise RuntimeError(
+        "AI service is temporarily unavailable — please check your API keys in Settings or try again shortly."
+    )
 
 
 def call_gemini_tts(api_key: str, model_id: str, voice_name: str, prompt_text: str) -> Tuple[bytes, str]:
@@ -1154,7 +1366,8 @@ def call_gemini_tts(api_key: str, model_id: str, voice_name: str, prompt_text: s
             "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}},
         },
     }
-    r = requests.post(url, json=payload, timeout=45)
+    log.info("[TTS:Gemini] requesting voice=%s model=%s chars=%d", voice_name, model_id, len(prompt_text))
+    r = requests.post(url, json=payload, timeout=35)
     data = _safe_json(r)
     if r.status_code != 200:
         msg = data.get("error", {}).get("message") or (r.text or "")[:180]
@@ -1165,7 +1378,9 @@ def call_gemini_tts(api_key: str, model_id: str, voice_name: str, prompt_text: s
     for p in data.get("candidates", [{}])[0].get("content", {}).get("parts", []):
         inl = p.get("inlineData") or p.get("inline_data")
         if inl and inl.get("data"):
-            return base64.b64decode(inl["data"]), inl.get("mimeType") or inl.get("mime_type") or "audio/L16;rate=24000"
+            audio_bytes = base64.b64decode(inl["data"])
+            log.info("[TTS:Gemini] received voice=%s bytes=%d", voice_name, len(audio_bytes))
+            return audio_bytes, inl.get("mimeType") or inl.get("mime_type") or "audio/L16;rate=24000"
     raise RuntimeError("No audio output returned")
 
 
@@ -1176,99 +1391,143 @@ async def synth_neural_chunk(
     out_mp3: str,
     rate_override_pct: int = 0,
     pitch_override_hz: int = 0,
-) -> None:
+) -> str:
+    """Strictly uses the exact requested Neural voice — never silently substitutes another voice."""
     if not HAS_EDGE:
         raise RuntimeError("Microsoft Neural engine is unavailable.")
-    sn = (voice_id or "hi-IN-MadhurNeural").split("|")[0].strip()
-    if re.search(r"[\u0900-\u097F]", text) and (not sn.startswith("hi-IN")) and ("Multilingual" not in sn):
-        sn = "hi-IN-MadhurNeural"
+    _, sn = _resolve_strict_voice(voice_id, "neural")
+    if re.search(r"[\u0900-\u097F]", text) and (not sn.lower().startswith("hi-in")) and ("multilingual" not in sn.lower()):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Voice '{sn}' does not support Hindi (Devanagari) text. Pick a Hindi or Multilingual voice instead.",
+        )
 
     emo = EMOTIONS_MAP.get(emotion_id or "neutral", EMOTIONS_MAP["neutral"])
-    is_multi = "Multilingual" in sn
+    is_multi = "multilingual" in sn.lower()
     rate_pct = max(-50, min(80, emo["rate_pct"] + int(rate_override_pct or 0)))
     pitch_hz = 0 if is_multi else max(-40, min(40, emo["pitch_hz"] + int(pitch_override_hz or 0)))
     vol_pct = max(-40, min(40, emo["volume_pct"]))
 
+    log.info("[TTS:Neural] voice=%s emotion=%s rate=%+d%% pitch=%+dHz chars=%d", sn, emotion_id, rate_pct, pitch_hz, len(text))
     last_err = None
     for attempt in range(3):
         try:
             if attempt == 0 and emo.get("ssml_style") and not is_multi:
-                # Try native expressive prosody first where supported, fallback cleanly on error
                 comm = edge_tts.Communicate(
-                    text=text,
-                    voice=sn,
-                    rate=f"{rate_pct:+d}%",
-                    pitch=f"{pitch_hz:+d}Hz",
-                    volume=f"{vol_pct:+d}%",
+                    text=text, voice=sn, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz", volume=f"{vol_pct:+d}%",
                 )
             elif attempt < 2:
                 comm = edge_tts.Communicate(
-                    text=text,
-                    voice=sn,
-                    rate=f"{rate_pct:+d}%",
-                    pitch=f"{pitch_hz:+d}Hz",
+                    text=text, voice=sn, rate=f"{rate_pct:+d}%", pitch=f"{pitch_hz:+d}Hz",
                 )
             else:
                 comm = edge_tts.Communicate(text=text, voice=sn)
 
             await asyncio.wait_for(comm.save(out_mp3), timeout=25)
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 100:
-                return
+                log.info("[TTS:Neural] ok voice=%s bytes=%d", sn, os.path.getsize(out_mp3))
+                return sn
         except Exception as e:
             last_err = e
-            await asyncio.sleep(0.35 * (attempt + 1))
+            await asyncio.sleep(0.3 * (attempt + 1))
 
-    raise RuntimeError(f"Voice synthesis failed: {str(last_err)[:140]}")
+    raise RuntimeError(f"Voice synthesis failed for '{sn}': {str(last_err)[:140]}")
 
 
+# ================= RESILIENT VIDEO SCRIPT PARSER =================
 def _extract_json_obj(raw: str) -> Optional[dict]:
     txt = (raw or "").strip()
     if not txt:
         return None
-    try:
-        o = json.loads(txt)
-        if isinstance(o, dict):
-            return o
-    except Exception:
-        pass
+    candidates = [txt]
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", txt, flags=re.DOTALL | re.IGNORECASE)
     if m:
-        try:
-            o = json.loads(m.group(1))
-            if isinstance(o, dict):
-                return o
-        except Exception:
-            pass
+        candidates.insert(0, m.group(1))
     s, e = txt.find("{"), txt.rfind("}")
     if s != -1 and e > s:
-        try:
-            o = json.loads(txt[s:e + 1])
-            if isinstance(o, dict):
-                return o
-        except Exception:
-            pass
+        candidates.append(txt[s:e + 1])
+
+    for cand in candidates:
+        for variant in (cand, re.sub(r",\s*([}\]])", r"\1", cand)):
+            try:
+                o = json.loads(variant)
+                if isinstance(o, dict):
+                    return o
+            except Exception:
+                pass
     return None
 
 
 def _clean_spoken(text: str) -> str:
     s = (text or "").strip()
+    s = re.sub(r"```[\s\S]*?```", "", s)
     s = re.sub(r"\[[^\]]*\]", "", s)
-    s = re.sub(r"\((?:pause|beat|sfx|music|hook|outro|intro)[^)]*\)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\((?:pause|beat|sfx|music|hook|outro|intro|scene|visual|cut)[^)]*\)", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^(?:hook|script|voiceover|vo|title|seo title|description|hashtags|tags)\s*[:\-]\s*", "", s, flags=re.IGNORECASE | re.MULTILINE)
+    s = re.sub(r"[*_#`]+", "", s)
     s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
+
+
+def _parse_labeled_sections(raw_text: str) -> Dict[str, str]:
+    """Parse fallback text like 'Title: ... \\n Hook: ... \\n Script: ... \\n Description: ... \\n Tags: ...'."""
+    sections: Dict[str, str] = {}
+    label_re = re.compile(
+        r"^\s*(?:\*{0,2}|#{1,3}\s*)(seo\s*title|title|hook|script|voiceover(?:\s*script)?|description|hashtags|tags)\s*(?:\*{0,2})\s*[:\-]\s*(.*)$",
+        flags=re.IGNORECASE,
+    )
+    current_key = ""
+    buf: List[str] = []
+
+    def _flush():
+        if current_key:
+            sections[current_key] = "\n".join(buf).strip()
+
+    for line in (raw_text or "").splitlines():
+        m = label_re.match(line)
+        if m:
+            _flush()
+            k = m.group(1).lower().strip()
+            if "title" in k:
+                current_key = "seo_title"
+            elif "hook" in k:
+                current_key = "hook"
+            elif "script" in k or "voiceover" in k:
+                current_key = "script"
+            elif "desc" in k:
+                current_key = "description"
+            elif "hash" in k:
+                current_key = "hashtags"
+            elif "tag" in k:
+                current_key = "tags"
+            buf = [m.group(2).strip()] if m.group(2).strip() else []
+        else:
+            if current_key:
+                buf.append(line)
+    _flush()
+    return sections
 
 
 def _normalize_script_pack(raw_text: str, topic: str) -> Dict[str, Any]:
     parsed = _extract_json_obj(raw_text)
+    if not parsed:
+        labeled = _parse_labeled_sections(raw_text)
+        if labeled.get("script") or labeled.get("seo_title"):
+            parsed = labeled
+
     if parsed:
         script = _clean_spoken(str(parsed.get("script") or ""))
-        hook = str(parsed.get("hook") or "").strip()
+        hook = _clean_spoken(str(parsed.get("hook") or ""))
+        if not script and hook:
+            script = hook
         if script and not hook:
-            hook = re.split(r"(?<=[।\.!\?])\s+", script)[0].strip()
-        if hook and script and hook[:24].lower() not in script[:160].lower():
+            hook = re.split(r"(?<=[।\.!\?])\s+", script)[0].strip()[:140]
+        if hook and script and hook[:20].lower() not in script[:160].lower():
             script = f"{hook} {script}".strip()
-        seo_title = str(parsed.get("seo_title") or parsed.get("title") or topic).strip()[:95]
-        desc = str(parsed.get("description") or "").strip()
+        seo_title = re.sub(r"[*_#`\"']+", "", str(parsed.get("seo_title") or parsed.get("title") or topic)).strip()[:95]
+        desc = str(parsed.get("description") or f"{topic} — Subscribe for more!").strip()
+
         raw_ht = parsed.get("hashtags") or []
         if isinstance(raw_ht, str):
             raw_ht = re.split(r"[\s,]+", raw_ht)
@@ -1284,15 +1543,20 @@ def _normalize_script_pack(raw_text: str, topic: str) -> Dict[str, Any]:
                 hashtags.append(hs)
         if "#shorts" not in seen_h:
             hashtags.insert(0, "#Shorts")
+
         raw_tags = parsed.get("tags") or []
         if isinstance(raw_tags, str):
-            raw_tags = [x.strip() for x in raw_tags.split(",")]
+            raw_tags = [x.strip() for x in re.split(r"[,\n]+", raw_tags)]
         tags, seen_t = [], set()
         for t in raw_tags:
-            ts = str(t).strip().lstrip("#")
+            ts = str(t).strip().lstrip("#").strip("[]\"'")
             if ts and ts.lower() not in seen_t:
                 seen_t.add(ts.lower())
                 tags.append(ts)
+        if not tags:
+            slug = [w for w in re.findall(r"[A-Za-z0-9]+", topic) if len(w) > 2][:4]
+            tags = list(dict.fromkeys(slug + ["youtube shorts", "hinglish shorts", "hindi facts"]))
+
         return {
             "hook": hook,
             "script": script,
@@ -1302,6 +1566,7 @@ def _normalize_script_pack(raw_text: str, topic: str) -> Dict[str, Any]:
             "tags": tags[:20],
         }
 
+    # Graceful plain-text fallback
     cleaned = _clean_spoken(raw_text)
     first = re.split(r"(?<=[।\.!\?\n])\s*", cleaned)[0].strip()[:140]
     slug = [w for w in re.findall(r"[A-Za-z0-9]+", topic) if len(w) > 2][:4]
@@ -1330,7 +1595,7 @@ def _pcm_to_wav(raw_bytes: bytes, mime: str, out_wav: str):
 
 
 # ================= FASTAPI APP =================
-app = FastAPI(title="AI Voice Studio")
+app = FastAPI(title=APP_NAME)
 
 if os.path.isdir(STATIC_DIR):
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -1371,6 +1636,7 @@ class ScriptPackReq(BaseModel):
 class TtsPlanReq(BaseModel):
     text: str
     provider: str = "neural"
+    voice_id: str = ""
 
 
 class TtsChunkReq(BaseModel):
@@ -1390,13 +1656,24 @@ class PreviewReq(BaseModel):
     text: str = ""
 
 
+class EditorAiPlanReq(BaseModel):
+    clips: List[Dict[str, Any]] = []
+    total_duration: float = 0.0
+    audio_duration: float = 0.0
+    script_text: str = ""
+    aspect_ratio: str = "9:16"
+    preset: str = ""
+    instruction: str = ""
+    model: str = "auto"
+
+
 @app.get("/", response_class=HTMLResponse)
 def serve_index():
     p = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(p):
         with open(p, "r", encoding="utf-8") as f:
             return HTMLResponse(f.read())
-    return HTMLResponse("<h1>AI Voice Studio static files missing</h1>", status_code=500)
+    return HTMLResponse(f"<h1>{APP_NAME} static files missing</h1>", status_code=500)
 
 
 @app.get("/manifest.json")
@@ -1411,7 +1688,7 @@ def serve_favicon():
 
 @app.get("/api/health")
 def api_health():
-    return {"ok": True, "ready": True, "has_ffmpeg": HAS_FFMPEG}
+    return {"ok": True, "ready": True, "app": APP_NAME, "has_ffmpeg": HAS_FFMPEG}
 
 
 # ---- AUTH ----
@@ -1451,7 +1728,6 @@ def api_login(req: LoginReq):
     if not ident or not pwd:
         raise HTTPException(status_code=400, detail="Please enter your email and password.")
 
-    # Admin fallback login (studio_user / STUDIO_PASSWORD env var)
     if ADMIN_PASSWORD and hmac.compare_digest(ident, ADMIN_USER.lower()) and hmac.compare_digest(pwd, ADMIN_PASSWORD):
         tok = create_auth_token(ADMIN_USER, "Admin", is_admin=True)
         return {"token": tok, "user": {"email": ADMIN_USER, "name": "Admin", "is_admin": True}}
@@ -1478,8 +1754,7 @@ def api_auth_me(
     x_studio_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    user = require_user(x_studio_token, authorization)
-    return {"user": user}
+    return {"user": require_user(x_studio_token, authorization)}
 
 
 # ---- BOOTSTRAP & SETTINGS STATUS ----
@@ -1492,8 +1767,12 @@ def api_bootstrap(
     user = require_user(x_studio_token, authorization)
     ks = KEY_POOL.snapshot()
     ukeys = extract_user_keys(request)
-    has_ai = bool(ks["gemini_total"] or ks["openrouter_total"] or ukeys["gemini"] or ukeys["openrouter"])
+    has_ai = bool(
+        ks["gemini_total"] or ks["cloudflare_total"] or ks["openrouter_total"]
+        or ukeys["gemini"] or ukeys["cloudflare"] or ukeys["openrouter"]
+    )
     return {
+        "app": APP_NAME,
         "user": user,
         "voices": {
             "neural": NEURAL_VOICES_META,
@@ -1558,12 +1837,8 @@ async def api_file_extract(
             raise HTTPException(status_code=400, detail="PDF reader is not available on server.")
         try:
             reader = PdfReader(io.BytesIO(raw))
-            pages = []
-            for p in reader.pages[:25]:
-                t = p.extract_text() or ""
-                if t.strip():
-                    pages.append(t.strip())
-            text = "\n\n".join(pages)
+            pages = [(p.extract_text() or "").strip() for p in reader.pages[:25]]
+            text = "\n\n".join([t for t in pages if t])
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Could not read PDF: {str(e)[:120]}")
     else:
@@ -1601,11 +1876,7 @@ async def api_chat(
         )
 
     persona_obj = PERSONAS_MAP.get(req.persona or "general", PERSONAS_MAP["general"])
-    sys_parts = [persona_obj["prompt"]]
-    if (req.custom_system_prompt or "").strip():
-        sys_parts.append(f"Additional user instructions:\n{req.custom_system_prompt.strip()}")
-    sys_prompt = "\n\n".join(sys_parts)
-
+    sys_prompt = _build_full_system_prompt(persona_obj["prompt"], req.custom_system_prompt)
     ukeys = extract_user_keys(request)
     try:
         res = await asyncio.to_thread(
@@ -1623,11 +1894,7 @@ async def api_chat(
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
-    return {
-        "reply": res["text"],
-        "model": res["model"],
-        "provider": res["provider"],
-    }
+    return {"reply": res["text"], "model": res["model"], "provider": res["provider"]}
 
 
 # ---- VIDEO SCRIPT PACK ----
@@ -1645,22 +1912,21 @@ async def api_script_generate(
 
     dur = max(20, min(120, int(req.duration_sec or 45)))
     target_words = max(55, int(round((dur / 60.0) * 145)))
-    extra = (req.custom_system_prompt or "").strip()
 
-    sys_prompt = (
+    role_p = (
         f"{PERSONAS_MAP['script_writer']['prompt']}\n"
-        f"{extra}\n\n"
+        f"{(req.custom_system_prompt or '').strip()}\n\n"
         "Return ONLY a valid JSON object (no markdown fences, no extra prose) with EXACT keys:\n"
         "{\n"
+        '  "seo_title": "Catchy curiosity-driven title under 70 characters",\n'
         '  "hook": "Scroll-stopping first 3-second hook line",\n'
         f'  "script": "Complete ~{dur}-second spoken voiceover script ({target_words-15} to {target_words+15} words). Start directly with the hook. Clean TTS-ready punctuation only—NO emojis, NO brackets, NO stage notes, NO timestamps.",\n'
-        '  "seo_title": "Catchy curiosity-driven title under 70 characters",\n'
         '  "description": "2-3 punchy SEO description lines with a brief CTA",\n'
         '  "hashtags": ["#Shorts", "...5 to 8 relevant hashtags"],\n'
         '  "tags": ["12 to 18 comma-ready YouTube search tags without #"]\n'
         "}"
-    ).strip()
-
+    )
+    sys_prompt = _build_full_system_prompt(role_p)
     user_prompt = (
         f"Topic: {topic}\n"
         f"Niche: {req.niche}\n"
@@ -1697,7 +1963,125 @@ async def api_script_generate(
     }
 
 
-# ---- TTS CHUNKING, PREVIEW & SYNTHESIS ----
+# ---- AI MAGIC EDIT COPILOT PLANNER ----
+@app.post("/api/editor/ai-plan")
+async def api_editor_ai_plan(
+    req: EditorAiPlanReq,
+    request: Request,
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_user(x_studio_token, authorization)
+    total_dur = max(1.0, float(req.total_duration or req.audio_duration or 12.0))
+    clip_summary = [
+        {
+            "index": i,
+            "type": c.get("type", "image"),
+            "duration": round(float(c.get("duration", 3.0)), 2),
+            "name": str(c.get("name", f"Clip {i + 1}"))[:40],
+        }
+        for i, c in enumerate((req.clips or [])[:20])
+    ]
+
+    role_p = (
+        "You are an expert short-form video editor (InShot / CapCut / Reels style). "
+        "Return ONLY a valid JSON object (no markdown fences, no commentary) describing edits to apply:\n"
+        "{\n"
+        '  "summary": "Short friendly explanation of edits applied",\n'
+        '  "aspect_ratio": "9:16 | 16:9 | 1:1 | 4:5 | keep",\n'
+        '  "filter": { "preset": "none|vivid|cinematic|warm|cool|bw|vintage", "brightness": 1.0, "contrast": 1.0, "saturation": 1.0, "grayscale": 0, "sepia": 0 },\n'
+        '  "effect": "none | vignette | flash | shake | zoom_pulse",\n'
+        '  "clip_updates": [ { "index": 0, "animation": "none|zoom_in|zoom_out|pan_left|pan_right|fade_in|fade_out", "transition": "cut|crossfade|slide", "duration": null } ],\n'
+        '  "captions": [ { "text": "Short punchy caption (3-7 words)", "start": 0.0, "end": 2.5, "animation": "pop|fade|slide_up|slide_left|typewriter", "color": "#FFFFFF", "bg": "#111111CC", "y": 0.78 } ]\n'
+        "}\n"
+        "Rules:\n"
+        "- Keep caption timings inside 0 .. total_duration without overlapping excessively.\n"
+        "- If script_text is given, split it naturally into punchy Hinglish/Hindi captions across the timeline.\n"
+        "- Prefer bold pop captions and subtle Ken Burns zoom_in/zoom_out for Viral Shorts.\n"
+    )
+    sys_prompt = _build_full_system_prompt(role_p)
+    user_p = json.dumps(
+        {
+            "preset": req.preset,
+            "instruction": req.instruction or req.preset or "Make this look like a viral YouTube Short",
+            "aspect_ratio": req.aspect_ratio,
+            "total_duration": round(total_dur, 2),
+            "audio_duration": round(float(req.audio_duration or 0.0), 2),
+            "clips": clip_summary,
+            "script_text": (req.script_text or "")[:1800],
+        },
+        ensure_ascii=False,
+    )
+
+    ukeys = extract_user_keys(request)
+    try:
+        res = await asyncio.to_thread(
+            route_ai_text,
+            [{"role": "user", "content": user_p}],
+            sys_prompt,
+            req.model,
+            ukeys,
+            "",
+            "image/jpeg",
+            0.7,
+            1800,
+            True,
+        )
+        plan = _extract_json_obj(res["text"])
+        if not plan:
+            raise RuntimeError("Could not parse AI edit plan JSON")
+        return {"plan": plan, "provider": res["provider"], "model": res["model"]}
+    except Exception as e:
+        # Resilient deterministic fallback plan so AI Magic Edit always feels reliable
+        log.warning("Editor AI plan fallback triggered: %s", str(e)[:120])
+        preset_l = (req.preset or req.instruction or "").lower()
+        is_cine = "cinematic" in preset_l
+        is_fast = "beat" in preset_l or "fast" in preset_l
+        captions: List[Dict[str, Any]] = []
+        if (req.script_text or "").strip():
+            words = req.script_text.strip().split()
+            chunk_sz = 4 if is_fast else 5
+            groups = [" ".join(words[i:i + chunk_sz]) for i in range(0, len(words), chunk_sz)][:18]
+            seg = total_dur / max(1, len(groups))
+            for i, g in enumerate(groups):
+                captions.append({
+                    "text": g,
+                    "start": round(i * seg, 2),
+                    "end": round(min(total_dur, (i + 1) * seg), 2),
+                    "animation": "fade" if is_cine else "pop",
+                    "color": "#FFFFFF",
+                    "bg": "#000000B0",
+                    "y": 0.78,
+                })
+        anims = ["zoom_in", "pan_right", "zoom_out", "pan_left"]
+        clip_updates = [
+            {
+                "index": i,
+                "animation": anims[i % len(anims)],
+                "transition": "crossfade" if is_cine else ("slide" if is_fast else "crossfade"),
+                "duration": round(max(1.2, float(c.get("duration", 3.0)) * (0.65 if is_fast else 1.0)), 2) if c.get("type") == "image" and is_fast else None,
+            }
+            for i, c in enumerate(clip_summary)
+        ]
+        fallback_plan = {
+            "summary": f"Applied smart {req.preset or 'auto-edit'} layout locally (AI keys unavailable/rate-limited).",
+            "aspect_ratio": "9:16" if "short" in preset_l or "viral" in preset_l else "keep",
+            "filter": {
+                "preset": "cinematic" if is_cine else "vivid",
+                "brightness": 0.98 if is_cine else 1.04,
+                "contrast": 1.15 if is_cine else 1.08,
+                "saturation": 0.92 if is_cine else 1.16,
+                "grayscale": 0,
+                "sepia": 0.12 if is_cine else 0,
+            },
+            "effect": "vignette" if is_cine else ("zoom_pulse" if is_fast else "none"),
+            "clip_updates": clip_updates,
+            "captions": captions,
+        }
+        return {"plan": fallback_plan, "provider": "local_smart_fallback", "model": "rule-based"}
+
+
+# ---- TTS CHUNKING, PREVIEW & STRICT VOICE SYNTHESIS ----
 @app.post("/api/tts/plan")
 def api_tts_plan(
     req: TtsPlanReq,
@@ -1705,9 +2089,13 @@ def api_tts_plan(
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    max_len = 500 if req.provider == "gemini" else 210
+    prov = (req.provider or "neural").lower()
+    if req.voice_id:
+        prov, resolved = _resolve_strict_voice(req.voice_id, prov)
+        log.info("[TTS:Plan] provider=%s voice=%s chars=%d", prov, resolved, len(req.text or ""))
+    max_len = 500 if prov == "gemini" else 210
     chunks = split_text_smart(req.text, max_len=max_len)
-    return {"chunks": chunks, "total": len(chunks)}
+    return {"chunks": chunks, "total": len(chunks), "provider": prov}
 
 
 @app.post("/api/voice/preview")
@@ -1718,12 +2106,10 @@ async def api_voice_preview(
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    vid = (req.voice_id or "").strip()
-    if not vid:
-        raise HTTPException(status_code=400, detail="Missing voice id.")
-    prov = (req.provider or "neural").lower()
+    prov, vid = _resolve_strict_voice(req.voice_id, req.provider)
     emo_id = req.emotion or "neutral"
     emo = EMOTIONS_MAP.get(emo_id, EMOTIONS_MAP["neutral"])
+    log.info("[TTS:Preview] provider=%s voice=%s emotion=%s", prov, vid, emo_id)
 
     sample_text = (req.text or "").strip()[:140]
     if not sample_text:
@@ -1736,7 +2122,7 @@ async def api_voice_preview(
     with tempfile.TemporaryDirectory() as td:
         if prov == "gemini":
             ukeys = extract_user_keys(request)
-            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"])
+            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"], skip_cooling=False)
             if not cands:
                 raise HTTPException(status_code=400, detail="Please add a Gemini key in Settings to preview Gemini voices.")
             prompt = f"Speak in this style: {emo['gemini_prompt']}. Read only:\n\n{sample_text}"
@@ -1746,13 +2132,12 @@ async def api_voice_preview(
                     raw_bytes, mime = await asyncio.to_thread(
                         call_gemini_tts, entry.key, "gemini-2.5-flash-preview-tts", vid, prompt
                     )
-                    entry.mark_success()
-                    KEY_POOL.advance("gemini", entry)
+                    KEY_POOL.mark_entry_success("gemini", entry)
                     break
                 except Exception as e:
                     sc = getattr(e, "status_code", None)
-                    ra = getattr(e, "retry_after", 60)
-                    entry.mark_error(str(e), status_code=sc, cooldown_sec=ra if sc == 429 else 15)
+                    ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
+                    KEY_POOL.mark_entry_error("gemini", entry, str(e), status_code=sc, cooldown_sec=ra)
             if raw_bytes is None:
                 raise HTTPException(status_code=429, detail="Preview unavailable — all Gemini keys rate-limited or invalid.")
             wav_p = os.path.join(td, "prev.wav")
@@ -1761,14 +2146,14 @@ async def api_voice_preview(
             if HAS_FFMPEG:
                 ffmpeg_convert_and_master(wav_p, mp3_p, output_format="mp3")
                 with open(mp3_p, "rb") as f:
-                    return Response(content=f.read(), media_type="audio/mpeg")
+                    return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": vid})
             with open(wav_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/wav")
+                return Response(content=f.read(), media_type="audio/wav", headers={"X-Voice-Used": vid})
         else:
             out_mp3 = os.path.join(td, "prev.mp3")
-            await synth_neural_chunk(sample_text, vid, emo_id, out_mp3)
+            used_voice = await synth_neural_chunk(sample_text, vid, emo_id, out_mp3)
             with open(out_mp3, "rb") as f:
-                return Response(content=f.read(), media_type="audio/mpeg")
+                return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": used_voice})
 
 
 @app.post("/api/tts/chunk")
@@ -1782,14 +2167,15 @@ async def api_tts_chunk(
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Chunk text cannot be empty.")
-    prov = (req.provider or "neural").lower()
+    prov, vid = _resolve_strict_voice(req.voice_id, req.provider)
     emo_id = req.emotion or "neutral"
     emo = EMOTIONS_MAP.get(emo_id, EMOTIONS_MAP["neutral"])
+    log.info("[TTS:Chunk] provider=%s voice=%s emotion=%s chars=%d", prov, vid, emo_id, len(text))
 
     with tempfile.TemporaryDirectory() as td:
         if prov == "gemini":
             ukeys = extract_user_keys(request)
-            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"])
+            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"], skip_cooling=False)
             if not cands:
                 raise HTTPException(status_code=400, detail="No Gemini key configured. Add one in Settings or switch to a Microsoft Neural voice.")
             prompt = f"Speak in this style: {emo['gemini_prompt']}. Read ONLY this text verbatim:\n\n{text}"
@@ -1797,33 +2183,32 @@ async def api_tts_chunk(
             for entry in cands:
                 try:
                     raw_bytes, mime = await asyncio.to_thread(
-                        call_gemini_tts, entry.key, req.tts_model or "gemini-2.5-flash-preview-tts", req.voice_id or "Puck", prompt
+                        call_gemini_tts, entry.key, req.tts_model or "gemini-2.5-flash-preview-tts", vid, prompt
                     )
-                    entry.mark_success()
-                    KEY_POOL.advance("gemini", entry)
+                    KEY_POOL.mark_entry_success("gemini", entry)
                     break
                 except Exception as e:
                     sc = getattr(e, "status_code", None)
-                    ra = getattr(e, "retry_after", 60)
-                    entry.mark_error(str(e), status_code=sc, cooldown_sec=ra if sc == 429 else (300 if sc in (401, 403) else 15))
+                    ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
+                    KEY_POOL.mark_entry_error("gemini", entry, str(e), status_code=sc, cooldown_sec=ra)
             if raw_bytes is None:
-                raise HTTPException(status_code=429, detail="All Gemini voice keys failed or reached rate limits. Please try again or use a Neural voice.")
+                raise HTTPException(status_code=429, detail="All Gemini voice keys failed or reached rate limits. Try again shortly or use a Neural voice.")
             wav_p = os.path.join(td, "chunk.wav")
             _pcm_to_wav(raw_bytes, mime, wav_p)
             with open(wav_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/wav")
+                return Response(content=f.read(), media_type="audio/wav", headers={"X-Voice-Used": vid})
         else:
             mp3_p = os.path.join(td, "chunk.mp3")
-            await synth_neural_chunk(
+            used_voice = await synth_neural_chunk(
                 text=text,
-                voice_id=req.voice_id,
+                voice_id=vid,
                 emotion_id=emo_id,
                 out_mp3=mp3_p,
                 rate_override_pct=req.rate_pct,
                 pitch_override_hz=req.pitch_hz,
             )
             with open(mp3_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/mpeg")
+                return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": used_voice})
 
 
 @app.post("/api/tts/merge")
@@ -1831,6 +2216,7 @@ async def api_tts_merge(
     files: List[UploadFile] = File(...),
     mastering: str = Form("{}"),
     output_format: str = Form("mp3"),
+    voice_id: str = Form(""),
     x_studio_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
@@ -1841,6 +2227,7 @@ async def api_tts_merge(
     pause_sec = float(m.get("pause_sec", 0.25))
     remove_silence = bool(m.get("remove_silence", False))
     fmt = "wav" if (output_format or "mp3").lower() == "wav" else "mp3"
+    log.info("[TTS:Merge] voice=%s chunks=%d fmt=%s", voice_id or "unspecified", len(files), fmt)
 
     with tempfile.TemporaryDirectory() as td:
         saved: List[str] = []
@@ -1875,16 +2262,33 @@ async def api_tts_merge(
         return Response(
             content=data,
             media_type=mime,
-            headers={"X-Audio-Duration": f"{dur:.2f}", "Cache-Control": "no-store"},
+            headers={
+                "X-Audio-Duration": f"{dur:.2f}",
+                "X-Voice-Used": voice_id or "",
+                "Cache-Control": "no-store",
+            },
         )
 
 
 # ---- AUDIO EDITOR & STUDIO MASTERING ----
+def _parse_opt_float(val: Optional[str]) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in ("null", "none", "nan"):
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except Exception:
+        return None
+
+
 @app.post("/api/audio/process")
 async def api_audio_process(
     file: UploadFile = File(...),
-    start_sec: Optional[float] = Form(None),
-    end_sec: Optional[float] = Form(None),
+    start_sec: Optional[str] = Form(None),
+    end_sec: Optional[str] = Form(None),
     remove_silence: str = Form("false"),
     mastering: str = Form("{}"),
     output_format: str = Form("mp3"),
@@ -1898,10 +2302,14 @@ async def api_audio_process(
     if len(raw) > 25 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Audio file too large (max 25 MB).")
 
+    s_sec = _parse_opt_float(start_sec)
+    e_sec = _parse_opt_float(end_sec)
     fmt = "wav" if (output_format or "mp3").lower() == "wav" else "mp3"
     m = json.loads(mastering or "{}")
     rem_sil = remove_silence.lower() == "true" or bool(m.get("remove_silence", False))
     ext = os.path.splitext(file.filename or "audio.mp3")[1].lower() or ".mp3"
+
+    log.info("[Audio:Process] ext=%s bytes=%d start=%s end=%s rem_sil=%s fmt=%s", ext, len(raw), s_sec, e_sec, rem_sil, fmt)
 
     with tempfile.TemporaryDirectory() as td:
         src_p = os.path.join(td, f"src{ext}")
@@ -1913,12 +2321,14 @@ async def api_audio_process(
             src_p,
             out_p,
             fmt,
-            start_sec,
-            end_sec,
+            s_sec,
+            e_sec,
             m,
             rem_sil,
             True,
         )
+        if not os.path.exists(out_p) or os.path.getsize(out_p) < 64:
+            raise HTTPException(status_code=500, detail="Audio processing produced empty output.")
         with open(out_p, "rb") as f:
             data = f.read()
         mime = "audio/wav" if fmt == "wav" else "audio/mpeg"
@@ -1959,14 +2369,14 @@ async def api_audio_convert(
 def main():
     port = int(os.environ.get("PORT", "7860"))
     ks = KEY_POOL.snapshot()
-    print("=" * 60, flush=True)
-    print("🎙️  AI VOICE STUDIO — MATERIAL LIGHT EDITION", flush=True)
+    print("=" * 62, flush=True)
+    print(f"🎙️  {APP_NAME} — MATERIAL LIGHT EDITION", flush=True)
     print(f"🌐 Voices: {len(NEURAL_VOICES_META)} Neural + {len(GEMINI_VOICE_ENTRIES)} Gemini = {len(NEURAL_VOICES_META) + len(GEMINI_VOICE_ENTRIES)} total", flush=True)
     print(f"🎛️  ffmpeg: {'READY (' + os.path.basename(FFMPEG_EXE) + ')' if HAS_FFMPEG else 'MISSING'}", flush=True)
-    print(f"🔑 Server key pool: {ks['gemini_total']} Gemini | {ks['openrouter_total']} OpenRouter", flush=True)
+    print(f"🔑 Server key pool: {ks['gemini_total']} Gemini | {ks['cloudflare_total']} Cloudflare | {ks['openrouter_total']} OpenRouter", flush=True)
     print(f"🔐 Admin fallback: {'ENABLED' if ADMIN_PASSWORD else 'OFF (SQLite Email Auth active)'}", flush=True)
     print(f"🚀 Listening on http://0.0.0.0:{port}", flush=True)
-    print("=" * 60, flush=True)
+    print("=" * 62, flush=True)
     uvicorn.run(app, host="0.0.0.0", port=port)
 
 

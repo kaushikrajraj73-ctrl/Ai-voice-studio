@@ -1,5 +1,5 @@
 /* ============================================================
- * AI Voice Studio — Clean Material Design 3 SPA
+ * Kaushik_AI_Studio — Clean Material Design 3 SPA
  * Strict per-user IndexedDB & localStorage isolation
  * ============================================================ */
 
@@ -28,7 +28,7 @@ const DEFAULT_SETTINGS = {
   remove_silence: false,
   loudnorm: true,
   micLang: 'hi-IN',
-  keys: { gem1: '', gem2: '', or1: '', or2: '' },
+  keys: { gem1: '', gem2: '', cfAcc: '', cfTok: '', or1: '', or2: '' },
 };
 
 const STATE = {
@@ -178,13 +178,14 @@ function openUserDb(email) {
   return new Promise((resolve, reject) => {
     const safeNs = String(email || 'anon').trim().toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
     const dbName = `avs_user_${safeNs}`;
-    const req = indexedDB.open(dbName, 1);
+    const req = indexedDB.open(dbName, 2);
     req.onupgradeneeded = (ev) => {
       const db = ev.target.result;
       if (!db.objectStoreNames.contains('chats')) db.createObjectStore('chats', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('clips')) db.createObjectStore('clips', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('previews')) db.createObjectStore('previews', { keyPath: 'key' });
       if (!db.objectStoreNames.contains('scripts')) db.createObjectStore('scripts', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('video_projects')) db.createObjectStore('video_projects', { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -239,6 +240,8 @@ function authHeaders(extra = {}) {
   const h = Object.assign({ 'X-Studio-Token': STATE.token }, extra);
   if (k.gem1) h['X-User-Gemini-Key'] = k.gem1;
   if (k.gem2) h['X-User-Gemini-Key-2'] = k.gem2;
+  if (k.cfAcc) h['X-User-CF-Account-Id'] = k.cfAcc;
+  if (k.cfTok) h['X-User-CF-Api-Token'] = k.cfTok;
   if (k.or1) h['X-User-OpenRouter-Key'] = k.or1;
   if (k.or2) h['X-User-OpenRouter-Key-2'] = k.or2;
   return h;
@@ -354,18 +357,19 @@ function clearInMemorySessionUI() {
     if ('value' in el) el.value = '';
     else el.innerHTML = '';
   });
-  ['chatInput', 'voiceScriptInput', 'scriptTopicInput', 'chatSearchInput', 'libSearchInput', 'voiceSearchInput', 'keyGem1', 'keyGem2', 'keyOr1', 'keyOr2'].forEach((id) => {
+  ['chatInput', 'voiceScriptInput', 'scriptTopicInput', 'chatSearchInput', 'libSearchInput', 'voiceSearchInput', 'keyGem1', 'keyGem2', 'keyCfAcc', 'keyCfTok', 'keyOr1', 'keyOr2'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
   document.getElementById('scriptPackCard').style.display = 'none';
   document.getElementById('editorClipTitle').textContent = 'No clip selected';
-  document.getElementById('editorClipMeta').textContent = 'Open a clip from Library, generate a voiceover, or upload an audio file.';
+  document.getElementById('editorClipMeta').textContent = 'Open a clip from Library, click Trim in the bottom player, or upload an audio file.';
   document.getElementById('btnEditorPreview').disabled = true;
   document.getElementById('btnEditorReset').disabled = true;
   document.getElementById('btnApplyTrim').disabled = true;
   document.getElementById('btnRemoveSilence').disabled = true;
   drawEditorWaveform();
+  if (typeof window.veResetOnLogout === 'function') window.veResetOnLogout();
 
   document.documentElement.setAttribute('data-theme', 'light');
 }
@@ -508,6 +512,8 @@ function savePersonalKeys() {
   STATE.settings.keys = {
     gem1: document.getElementById('keyGem1').value.trim(),
     gem2: document.getElementById('keyGem2').value.trim(),
+    cfAcc: document.getElementById('keyCfAcc').value.trim(),
+    cfTok: document.getElementById('keyCfTok').value.trim(),
     or1: document.getElementById('keyOr1').value.trim(),
     or2: document.getElementById('keyOr2').value.trim(),
   };
@@ -535,6 +541,8 @@ function applySettingsToUI() {
   const k = s.keys || {};
   document.getElementById('keyGem1').value = k.gem1 || '';
   document.getElementById('keyGem2').value = k.gem2 || '';
+  document.getElementById('keyCfAcc').value = k.cfAcc || '';
+  document.getElementById('keyCfTok').value = k.cfTok || '';
   document.getElementById('keyOr1').value = k.or1 || '';
   document.getElementById('keyOr2').value = k.or2 || '';
 
@@ -629,9 +637,33 @@ function switchView(name) {
   document.getElementById('inspAudio').style.display = isChat ? 'none' : 'block';
   document.getElementById('inspectorTitle').textContent = isChat ? 'Chat Settings' : 'Audio Controls';
   closeDrawers();
-  if (name === 'editor') setTimeout(drawEditorWaveform, 40);
+  if (name === 'editor') {
+    requestAnimationFrame(() => {
+      drawEditorWaveform();
+      if (typeof window.veRenderFrame === 'function') window.veRenderFrame();
+      if (typeof window.veRenderTimeline === 'function') window.veRenderTimeline();
+    });
+  }
   if (name === 'library') renderLibrary();
   if (name === 'voices') renderVoicesGrid();
+}
+
+function switchEditorSubTab(tab) {
+  const isVid = tab !== 'audio';
+  document.getElementById('edSubVideo').classList.toggle('active', isVid);
+  document.getElementById('edSubAudio').classList.toggle('active', !isVid);
+  document.getElementById('editorVideoPane').style.display = isVid ? 'flex' : 'none';
+  document.getElementById('editorAudioPane').style.display = isVid ? 'none' : 'block';
+  document.getElementById('vidTopActions').style.display = isVid ? 'flex' : 'none';
+  requestAnimationFrame(() => {
+    if (isVid && typeof window.veRenderFrame === 'function') {
+      window.veRenderFrame();
+      if (typeof window.veRenderTimeline === 'function') window.veRenderTimeline();
+    } else if (!isVid) {
+      drawEditorWaveform();
+      updateTrimUI();
+    }
+  });
 }
 function toggleSidebar() {
   const sb = document.getElementById('sidebar');
@@ -1377,12 +1409,13 @@ function cancelTtsGeneration() {
   }
 }
 
-async function generateVoiceover(overrideText = null, customTitle = null) {
+async function generateVoiceover(overrideText = null, customTitle = null, opts = {}) {
   const text = (overrideText !== null ? overrideText : document.getElementById('voiceScriptInput').value).trim();
-  if (!text) return toast('Please enter text to speak', 'error');
-  if (STATE.ttsAbort) return;
+  if (!text) { toast('Please enter text to speak', 'error'); return null; }
+  if (STATE.ttsAbort) return null;
 
   const v = getActiveVoiceObj();
+  if (!v || !v.id) { toast('Please select a voice first', 'error'); return null; }
   const emotion = STATE.settings.emotion || 'neutral';
   const m = getMasteringObj();
 
@@ -1391,10 +1424,10 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
   const ptxt = document.getElementById('ttsProgressText');
   const pfill = document.getElementById('ttsProgressFill');
 
-  btn.disabled = true;
-  pbox.style.display = 'flex';
-  ptxt.textContent = 'Planning chunks...';
-  pfill.style.width = '5%';
+  if (btn) btn.disabled = true;
+  if (pbox) pbox.style.display = 'flex';
+  if (ptxt) ptxt.textContent = `Planning (${v.name})...`;
+  if (pfill) pfill.style.width = '5%';
   STATE.ttsAbort = new AbortController();
 
   try {
@@ -1402,7 +1435,7 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: STATE.ttsAbort.signal,
-      body: JSON.stringify({ text, provider: v.provider }),
+      body: JSON.stringify({ text, provider: v.provider, voice_id: v.id }),
     });
     const plan = await planRes.json();
     if (!planRes.ok || !plan.chunks || !plan.chunks.length) {
@@ -1412,8 +1445,8 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
     const total = plan.chunks.length;
     const chunkBlobs = [];
     for (let i = 0; i < total; i++) {
-      ptxt.textContent = `Generating part ${i + 1}/${total}...`;
-      pfill.style.width = `${Math.round(((i + 0.15) / (total + 0.5)) * 100)}%`;
+      if (ptxt) ptxt.textContent = `Generating part ${i + 1}/${total} (${v.name})...`;
+      if (pfill) pfill.style.width = `${Math.round(((i + 0.15) / (total + 0.5)) * 100)}%`;
 
       const cr = await apiFetch('/api/tts/chunk', {
         method: 'POST',
@@ -1432,10 +1465,10 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
         throw new Error(err.detail || `Failed on part ${i + 1}`);
       }
       chunkBlobs.push(await cr.blob());
-      pfill.style.width = `${Math.round(((i + 1) / (total + 0.5)) * 100)}%`;
+      if (pfill) pfill.style.width = `${Math.round(((i + 1) / (total + 0.5)) * 100)}%`;
     }
 
-    ptxt.textContent = 'Mastering studio audio...';
+    if (ptxt) ptxt.textContent = 'Mastering studio audio...';
     const fd = new FormData();
     chunkBlobs.forEach((b, idx) => {
       const ext = b.type.includes('wav') ? 'wav' : 'mp3';
@@ -1443,6 +1476,7 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
     });
     fd.append('mastering', JSON.stringify(m));
     fd.append('output_format', 'mp3');
+    fd.append('voice_id', `${v.provider}::${v.id}`);
 
     const mr = await apiFetch('/api/tts/merge', {
       method: 'POST',
@@ -1455,7 +1489,7 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
     }
     const dur = parseFloat(mr.headers.get('X-Audio-Duration') || '0') || 0;
     const finalBlob = await mr.blob();
-    pfill.style.width = '100%';
+    if (pfill) pfill.style.width = '100%';
 
     const clip = {
       id: `clip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1472,14 +1506,16 @@ async function generateVoiceover(overrideText = null, customTitle = null) {
       audioBlob: finalBlob,
     };
     await saveClipToLibrary(clip);
-    playClipInPlayer(clip);
-    toast('Voice generated & saved to Library', 'success');
+    if (!opts.skipPlayer) playClipInPlayer(clip);
+    toast(`Generated with ${v.name} & saved to Library`, 'success');
+    return clip;
   } catch (e) {
     if (e.name !== 'AbortError') toast(e.message || 'Generation failed', 'error');
+    return null;
   } finally {
     STATE.ttsAbort = null;
-    btn.disabled = false;
-    pbox.style.display = 'none';
+    if (btn) btn.disabled = false;
+    if (pbox) pbox.style.display = 'none';
   }
 }
 
@@ -1563,6 +1599,16 @@ function sendScriptPackToVoice() {
   switchView('voices');
   toast('Script sent to Voices');
 }
+function sendScriptPackToVideoEditor() {
+  const s = document.getElementById('scriptPackBody').value.trim();
+  if (!s) return;
+  const aiInp = document.getElementById('veAiScriptInput');
+  if (aiInp) aiInp.value = s;
+  switchView('editor');
+  switchEditorSubTab('video');
+  if (typeof window.veSetMode === 'function') window.veSetMode('ai');
+  toast('Script loaded in Video Editor AI Magic Edit');
+}
 
 /* ============================================================
  * LIBRARY (UNLIMITED PERSISTENT PER-USER INDEXEDDB)
@@ -1637,8 +1683,9 @@ function playClipById(id) {
 function editClipById(id) {
   const c = STATE.clips.find((x) => x.id === id);
   if (c) {
-    loadClipIntoEditor(c);
     switchView('editor');
+    switchEditorSubTab('audio');
+    loadClipIntoEditor(c);
   }
 }
 async function renameClip(id) {
@@ -1748,8 +1795,9 @@ function downloadCurrentClip(fmt) {
 }
 function openCurrentClipInEditor() {
   if (STATE.playerClip) {
-    loadClipIntoEditor(STATE.playerClip);
     switchView('editor');
+    switchEditorSubTab('audio');
+    loadClipIntoEditor(STATE.playerClip);
   }
 }
 function deleteCurrentClip() {
@@ -1769,7 +1817,24 @@ mainAudio.addEventListener('timeupdate', () => {
 /* ============================================================
  * INTERACTIVE AUDIO EDITOR (DRAGGABLE TRIM HANDLES + FFMPEG)
  * ============================================================ */
+function _probeBlobDuration(blob) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const a = new Audio();
+    a.preload = 'metadata';
+    const done = (val) => {
+      URL.revokeObjectURL(url);
+      resolve(isFinite(val) && val > 0 ? val : 0);
+    };
+    a.onloadedmetadata = () => done(a.duration);
+    a.onerror = () => done(0);
+    setTimeout(() => done(0), 2500);
+    a.src = url;
+  });
+}
+
 async function loadClipIntoEditor(clip) {
+  if (!clip || !clip.audioBlob) return toast('Invalid audio clip', 'error');
   stopEditorPreview();
   STATE.editorClip = Object.assign({}, clip);
   STATE.trimStartPct = 0;
@@ -1781,6 +1846,7 @@ async function loadClipIntoEditor(clip) {
   document.getElementById('btnApplyTrim').disabled = false;
   document.getElementById('btnRemoveSilence').disabled = false;
 
+  let decodedOk = false;
   try {
     const buf = await clip.audioBlob.arrayBuffer();
     const AC = window.AudioContext || window.webkitAudioContext;
@@ -1800,12 +1866,19 @@ async function loadClipIntoEditor(clip) {
       peaks.push(mx);
     }
     STATE.editorPeaks = peaks;
+    decodedOk = true;
     ctx.close().catch(() => {});
   } catch (_) {
     STATE.editorPeaks = Array.from({ length: 160 }, (_, i) => 0.15 + Math.abs(Math.sin(i * 0.25)) * 0.45);
   }
-  updateTrimUI();
-  drawEditorWaveform();
+  if (!decodedOk || !STATE.editorClip.duration) {
+    const d = await _probeBlobDuration(clip.audioBlob);
+    if (d > 0) STATE.editorClip.duration = d;
+  }
+  requestAnimationFrame(() => {
+    updateTrimUI();
+    drawEditorWaveform();
+  });
 }
 
 function loadLocalAudioIntoEditor(inp) {
@@ -1887,20 +1960,41 @@ function initEditorTrimHandles() {
   if (!wrap || !hL || !hR) return;
 
   let active = null;
-  const onMove = (ev) => {
-    if (!active) return;
+  const setFromClientX = (clientX) => {
     const rect = wrap.getBoundingClientRect();
-    const pct = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    if (!rect.width) return;
+    const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     if (active === 'left') STATE.trimStartPct = Math.min(pct, STATE.trimEndPct - 0.02);
     if (active === 'right') STATE.trimEndPct = Math.max(pct, STATE.trimStartPct + 0.02);
     updateTrimUI();
   };
+  const onMove = (ev) => {
+    if (!active) return;
+    if (ev.cancelable) ev.preventDefault();
+    setFromClientX(ev.clientX);
+  };
   const onUp = () => { active = null; };
 
-  hL.addEventListener('pointerdown', (e) => { active = 'left'; hL.setPointerCapture(e.pointerId); });
-  hR.addEventListener('pointerdown', (e) => { active = 'right'; hR.setPointerCapture(e.pointerId); });
-  wrap.addEventListener('pointermove', onMove);
+  hL.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    active = 'left';
+    try { hL.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  hR.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    active = 'right';
+    try { hR.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.target === hL || e.target === hR) return;
+    const rect = wrap.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    active = Math.abs(pct - STATE.trimStartPct) <= Math.abs(pct - STATE.trimEndPct) ? 'left' : 'right';
+    setFromClientX(e.clientX);
+  });
+  window.addEventListener('pointermove', onMove, { passive: false });
   window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
   window.addEventListener('resize', () => { if (STATE.activeView === 'editor') drawEditorWaveform(); });
 }
 
@@ -2006,8 +2100,9 @@ async function refreshSettingsStatus() {
     const d = await r.json();
     const k = d.keys || {};
     el.innerHTML = `
-      Gemini pool: <strong>${k.gemini_healthy}/${k.gemini_total}</strong> ready •
-      OpenRouter pool: <strong>${k.openrouter_healthy}/${k.openrouter_total}</strong> ready<br/>
+      Gemini: <strong>${k.gemini_healthy || 0}/${k.gemini_total || 0}</strong> •
+      Cloudflare: <strong>${k.cloudflare_healthy || 0}/${k.cloudflare_total || 0}</strong> •
+      OpenRouter: <strong>${k.openrouter_healthy || 0}/${k.openrouter_total || 0}</strong><br/>
       Audio engine: <strong>${d.has_ffmpeg ? 'Ready (ffmpeg active)' : 'Limited'}</strong> •
       Memory: <strong>${d.ram_used_mb} / ${d.ram_total_mb} MB</strong>
     `;
@@ -2046,10 +2141,10 @@ async function exportBackup() {
   try {
     const scripts = await idbGetAll('scripts');
     const safeSettings = JSON.parse(JSON.stringify(STATE.settings));
-    if (safeSettings.keys) safeSettings.keys = { gem1: '', gem2: '', or1: '', or2: '' };
+    if (safeSettings.keys) safeSettings.keys = { gem1: '', gem2: '', cfAcc: '', cfTok: '', or1: '', or2: '' };
     const payload = {
-      app: 'AI Voice Studio',
-      version: 1,
+      app: 'Kaushik_AI_Studio',
+      version: 2,
       exportedAt: new Date().toISOString(),
       email: userEmailNs(),
       settings: safeSettings,
@@ -2061,7 +2156,7 @@ async function exportBackup() {
     const u = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = u;
-    a.download = `ai-voice-studio-backup-${userEmailNs().replace(/[^a-z0-9]/gi, '_')}.json`;
+    a.download = `kaushik-ai-studio-backup-${userEmailNs().replace(/[^a-z0-9]/gi, '_')}.json`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(u), 1500);
     toast('Backup exported', 'success');
