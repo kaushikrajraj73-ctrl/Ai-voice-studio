@@ -247,9 +247,14 @@ CHAT_MODELS = [
 ]
 
 GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
+GEMINI_VISION_FALLBACKS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"]
 CLOUDFLARE_TEXT_FALLBACKS = [
     "@cf/meta/llama-3.1-8b-instruct",
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+]
+CLOUDFLARE_VISION_FALLBACKS = [
+    "@cf/meta/llama-3.2-11b-vision-instruct",
+    "@cf/llava-hf/llava-1.5-7b-hf",
 ]
 OPENROUTER_FALLBACKS = [
     "openrouter/free",
@@ -257,6 +262,13 @@ OPENROUTER_FALLBACKS = [
     "google/gemma-3-27b-it:free",
     "deepseek/deepseek-chat-v3-0324:free",
 ]
+OPENROUTER_VISION_FALLBACKS = [
+    "google/gemma-3-27b-it:free",
+    "meta-llama/llama-3.2-11b-vision-instruct:free",
+    "qwen/qwen2.5-vl-72b-instruct:free",
+    "openrouter/free",
+]
+VISION_REQ_TIMEOUT_SEC = 22
 
 # ================= SQLITE AUTH & TOKEN HELPERS =================
 _DB_LOCK = threading.Lock()
@@ -1136,7 +1148,8 @@ def call_gemini_text(
     if system_prompt.strip():
         payload["systemInstruction"] = {"parts": [{"text": system_prompt.strip()}]}
 
-    r = requests.post(url, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    r = requests.post(url, json=payload, timeout=req_timeout)
     data = _safe_json(r)
     if r.status_code != 200:
         msg = data.get("error", {}).get("message") or (r.text or "")[:200]
@@ -1161,6 +1174,8 @@ def call_cloudflare_text(
     model_id: str,
     messages: List[Dict[str, str]],
     system_prompt: str = "",
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     temperature: float = 0.75,
     max_tokens: int = 2048,
 ) -> Tuple[str, str]:
@@ -1171,11 +1186,18 @@ def call_cloudflare_text(
     }
     payload = {
         "model": model_id,
-        "messages": _openai_style_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "messages": _openai_style_messages(
+            messages,
+            system_prompt=system_prompt,
+            with_sys=True,
+            image_b64=image_b64,
+            image_mime=image_mime,
+        ),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
     data = _safe_json(r)
     if r.status_code != 200:
         errs = data.get("errors") or []
@@ -1218,13 +1240,14 @@ def call_openrouter_text(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
-    r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    req_timeout = VISION_REQ_TIMEOUT_SEC if image_b64 else AI_REQ_TIMEOUT_SEC
+    r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
     data = _safe_json(r)
     if r.status_code == 400 and system_prompt.strip():
         et = (data.get("error", {}).get("message") or r.text or "").lower()
         if "system" in et or "developer" in et:
             payload["messages"] = _openai_style_messages(messages, system_prompt=system_prompt, with_sys=False, image_b64=image_b64, image_mime=image_mime)
-            r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+            r = requests.post(url, headers=headers, json=payload, timeout=req_timeout)
             data = _safe_json(r)
 
     if r.status_code != 200:
@@ -1242,6 +1265,20 @@ def call_openrouter_text(
     return content, data.get("model") or model_id
 
 
+def _normalize_image_input(image_b64: str, image_mime: str = "image/jpeg") -> Tuple[str, str]:
+    raw = (image_b64 or "").strip()
+    mime = (image_mime or "image/jpeg").strip() or "image/jpeg"
+    if not raw:
+        return "", mime
+    if raw.startswith("data:"):
+        m = re.match(r"^data:([^;,]+);base64,(.*)$", raw, flags=re.DOTALL | re.IGNORECASE)
+        if m:
+            mime = m.group(1).strip() or mime
+            raw = m.group(2).strip()
+    raw = re.sub(r"\s+", "", raw)
+    return raw, mime
+
+
 def route_ai_text(
     messages: List[Dict[str, str]],
     system_prompt: str = "",
@@ -1253,16 +1290,38 @@ def route_ai_text(
     max_tokens: int = 2048,
     json_mode: bool = False,
 ) -> Dict[str, Any]:
-    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI -> OpenRouter."""
+    """Fast hybrid priority chain: Gemini -> Cloudflare Workers AI -> OpenRouter (vision-aware)."""
     sel = (selected_model or "auto").strip()
     ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
+    img_b64, img_mime = _normalize_image_input(image_b64, image_mime)
+    has_image = bool(img_b64)
 
     # Always guarantee creator attribution rule is present on ALL providers
     full_sys = system_prompt.strip()
     if CREATOR_PROMPT_RULE not in full_sys:
         full_sys = _build_full_system_prompt(full_sys)
+    if has_image:
+        full_sys += (
+            "\n\nThe user has attached an image to this message. Carefully inspect the image and "
+            "accurately describe or answer questions about what is actually visible in it. "
+            "Do NOT claim you cannot see uploaded images."
+        )
+        log.info("[AI:Vision] routing image mime=%s b64_bytes=%d", img_mime, len(img_b64))
 
-    if sel != "auto" and sel.startswith("gemini-"):
+    if has_image:
+        # Always prioritize vision-capable models when an image is attached
+        if sel != "auto" and "/" in sel and ("vision" in sel.lower() or "vl" in sel.lower() or "gemma-3" in sel.lower()):
+            order = ["openrouter", "gemini", "cloudflare"]
+            or_models = [sel] + [m for m in OPENROUTER_VISION_FALLBACKS if m != sel][:2]
+        elif sel != "auto" and sel.startswith("@cf/") and ("vision" in sel.lower() or "llava" in sel.lower()):
+            order = ["cloudflare", "gemini", "openrouter"]
+            or_models = OPENROUTER_VISION_FALLBACKS[:2]
+        else:
+            order = ["gemini", "openrouter", "cloudflare"]
+            or_models = OPENROUTER_VISION_FALLBACKS[:3]
+        gem_models = GEMINI_VISION_FALLBACKS[:2]
+        cf_models = CLOUDFLARE_VISION_FALLBACKS[:2]
+    elif sel != "auto" and sel.startswith("gemini-"):
         order = ["gemini", "cloudflare", "openrouter"]
         gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:1]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
@@ -1279,7 +1338,7 @@ def route_ai_text(
         or_models = [sel] + [m for m in OPENROUTER_FALLBACKS if m != sel][:1]
     else:
         order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:1]  # fast jump to next key/provider if primary fails
+        gem_models = GEMINI_TEXT_FALLBACKS[:1]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_FALLBACKS[:2]
 
@@ -1297,33 +1356,30 @@ def route_ai_text(
             return None
         models = gem_models if prov == "gemini" else (cf_models if prov == "cloudflare" else or_models)
         for entry in cands:
-            # Skip Cloudflare for image attachments since llama text models don't handle image inlineData
-            if prov == "cloudflare" and image_b64:
-                attempts.append(f"{entry.label}: skipped for image input")
-                continue
             for mod in models:
                 try:
                     t0 = time.time()
                     if prov == "gemini":
                         text = call_gemini_text(
                             entry.key, mod, messages, system_prompt=full_sys,
-                            image_b64=image_b64, image_mime=image_mime,
+                            image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens, json_mode=json_mode,
                         )
                         actual_model = mod
                     elif prov == "cloudflare":
                         text, actual_model = call_cloudflare_text(
                             entry.extra, entry.key, mod, messages, system_prompt=full_sys,
+                            image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     else:
                         text, actual_model = call_openrouter_text(
                             entry.key, mod, messages, system_prompt=full_sys,
-                            image_b64=image_b64, image_mime=image_mime,
+                            image_b64=img_b64, image_mime=img_mime,
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     KEY_POOL.mark_entry_success(prov, entry)
-                    log.info("[AI] %s (%s) ok in %.2fs", prov, actual_model, time.time() - t0)
+                    log.info("[AI] %s (%s)%s ok in %.2fs", prov, actual_model, " [vision]" if has_image else "", time.time() - t0)
                     return {
                         "text": text,
                         "provider": prov,
@@ -1336,17 +1392,18 @@ def route_ai_text(
                     ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
                     msg = str(e)
                     attempts.append(f"{entry.label} ({mod}): {msg[:80]}")
+                    # When trying multiple vision models on the same key, try next model if 404/400 unsupported
+                    if has_image and sc in (400, 404) and mod != models[-1]:
+                        continue
                     KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
                     break  # immediately rotate to next key/provider for fast chat
         return None
 
-    # Pass 1: try only healthy (non-cooldown) keys in priority order
     for prov in order:
         hit = _try_provider(prov, skip_cooling=True)
         if hit:
             return hit
 
-    # Pass 2: if everything was on cooldown, make one quick attempt on least-recently-cooled key
     for prov in order:
         hit = _try_provider(prov, skip_cooling=False)
         if hit:
@@ -1396,11 +1453,6 @@ async def synth_neural_chunk(
     if not HAS_EDGE:
         raise RuntimeError("Microsoft Neural engine is unavailable.")
     _, sn = _resolve_strict_voice(voice_id, "neural")
-    if re.search(r"[\u0900-\u097F]", text) and (not sn.lower().startswith("hi-in")) and ("multilingual" not in sn.lower()):
-        raise HTTPException(
-            status_code=400,
-            detail=f"Voice '{sn}' does not support Hindi (Devanagari) text. Pick a Hindi or Multilingual voice instead.",
-        )
 
     emo = EMOTIONS_MAP.get(emotion_id or "neutral", EMOTIONS_MAP["neutral"])
     is_multi = "multilingual" in sn.lower()

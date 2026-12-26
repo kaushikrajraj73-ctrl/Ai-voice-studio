@@ -75,6 +75,12 @@ const STATE = {
   recognition: null,
   isListening: false,
 
+  speakingMsgIdx: null,
+  speakLoadingIdx: null,
+  speakAbort: null,
+  speakAudio: null,
+  speakBlobUrl: null,
+
   objectUrls: new Set(),
 };
 
@@ -325,6 +331,7 @@ function clearInMemorySessionUI() {
   if (STATE.chatAbort) { STATE.chatAbort.abort(); STATE.chatAbort = null; }
   if (STATE.ttsAbort) { STATE.ttsAbort.abort(); STATE.ttsAbort = null; }
   stopMic();
+  stopSpeakingReply();
   dismissPlayer();
   stopPreviewAudio();
   stopEditorPreview();
@@ -842,6 +849,7 @@ function getActiveChat() {
 }
 
 function createNewChat() {
+  stopSpeakingReply();
   STATE.activeChatId = null;
   STATE.pendingPhoto = null;
   STATE.pendingFile = null;
@@ -853,6 +861,7 @@ function createNewChat() {
 }
 
 function selectChat(id) {
+  stopSpeakingReply();
   STATE.activeChatId = id;
   renderChatHistoryList();
   renderChatMessages();
@@ -945,10 +954,13 @@ function renderChatMessages() {
           </div>
         </div>`;
     }
+    const isSpeaking = STATE.speakingMsgIdx === idx;
+    const isLoading = STATE.speakLoadingIdx === idx;
     return `
       <div class="msg-row assistant">
         <div class="msg-bubble">${renderMarkdown(m.content)}</div>
         <div class="msg-actions">
+          <button class="msg-act-btn speak-btn ${isSpeaking || isLoading ? 'active' : ''}" onclick="toggleListenReply(${idx})" title="${isSpeaking ? 'Stop reading' : 'Read aloud'}">${isLoading ? '⏳ Loading...' : (isSpeaking ? '■ Stop' : '🔊 Listen')}</button>
           <button class="msg-act-btn" onclick="copyChatMsg(${idx})">Copy</button>
           <button class="msg-act-btn" onclick="regenerateReply(${idx})">Regenerate</button>
           <button class="msg-act-btn" onclick="sendChatReplyToVoice(${idx})">Send to Voice</button>
@@ -1099,10 +1111,149 @@ async function editUserPrompt(idx) {
 async function regenerateReply(idx) {
   const chat = getActiveChat();
   if (!chat || STATE.chatStreaming) return;
-  // Remove assistant reply at idx and re-request from preceding messages
+  stopSpeakingReply();
+  // Preserve attached image from the preceding user turn if present
+  let attach = {};
+  const prevUser = chat.messages[idx - 1];
+  if (prevUser && prevUser.role === 'user' && prevUser.photoPreview && prevUser.photoPreview.startsWith('data:')) {
+    const m = prevUser.photoPreview.match(/^data:([^;,]+);base64,(.*)$/);
+    if (m) attach = { imgMime: m[1], imgB64: m[2] };
+  }
   chat.messages = chat.messages.slice(0, idx);
   await idbPut('chats', chat);
-  await fetchChatReply(chat);
+  await fetchChatReply(chat, attach);
+}
+
+function stopSpeakingReply(rerender = true) {
+  if (STATE.speakAbort) {
+    try { STATE.speakAbort.abort(); } catch (_) {}
+    STATE.speakAbort = null;
+  }
+  if (STATE.speakAudio) {
+    try { STATE.speakAudio.pause(); } catch (_) {}
+    STATE.speakAudio = null;
+  }
+  if (STATE.speakBlobUrl) {
+    revokeUrl(STATE.speakBlobUrl);
+    STATE.speakBlobUrl = null;
+  }
+  if (window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+  const changed = STATE.speakingMsgIdx !== null || STATE.speakLoadingIdx !== null;
+  STATE.speakingMsgIdx = null;
+  STATE.speakLoadingIdx = null;
+  if (rerender && changed && STATE.activeView === 'chat') renderChatMessages();
+}
+
+function _speakWithBrowserSynthesis(text, idx) {
+  return new Promise((resolve, reject) => {
+    if (!window.speechSynthesis) return reject(new Error('Browser speech not supported'));
+    try {
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      const hasHindi = /[\u0900-\u097F]/.test(text);
+      u.lang = hasHindi ? 'hi-IN' : 'en-IN';
+      const voices = window.speechSynthesis.getVoices() || [];
+      const match = hasHindi
+        ? voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('hi'))
+        : (voices.find((v) => v.lang && v.lang.toLowerCase() === 'en-in') || voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('en')));
+      if (match) u.voice = match;
+      u.rate = 1.0;
+
+      u.onend = () => {
+        if (STATE.speakingMsgIdx === idx) stopSpeakingReply();
+        resolve();
+      };
+      u.onerror = () => {
+        if (STATE.speakingMsgIdx === idx) stopSpeakingReply();
+        resolve();
+      };
+
+      STATE.speakLoadingIdx = null;
+      STATE.speakingMsgIdx = idx;
+      renderChatMessages();
+      window.speechSynthesis.speak(u);
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+async function toggleListenReply(idx) {
+  if (STATE.speakingMsgIdx === idx || STATE.speakLoadingIdx === idx) {
+    stopSpeakingReply();
+    return;
+  }
+  const chat = getActiveChat();
+  const msg = chat && chat.messages[idx];
+  if (!msg || !msg.content) return;
+
+  const clean = stripMarkdownForSpeech(msg.content).slice(0, 1200);
+  if (!clean) return;
+
+  stopSpeakingReply(false);
+  STATE.speakLoadingIdx = idx;
+  renderChatMessages();
+
+  // Prefer active studio Neural voice via /api/tts/chunk for crisp Hindi/Hinglish/English;
+  // seamlessly fall back to instant browser speechSynthesis if server TTS errors or is unavailable.
+  const activeV = getActiveVoiceObj();
+  const hasHindi = /[\u0900-\u097F]/.test(clean);
+  const useVoice = activeV && activeV.provider === 'neural'
+    ? activeV
+    : { provider: 'neural', id: hasHindi ? 'hi-IN-MadhurNeural' : 'en-IN-NeerjaExpressiveNeural' };
+
+  const ac = new AbortController();
+  STATE.speakAbort = ac;
+  const timeoutId = setTimeout(() => ac.abort(), 9000);
+
+  try {
+    const r = await apiFetch('/api/tts/chunk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: ac.signal,
+      body: JSON.stringify({
+        text: clean,
+        voice_id: useVoice.id,
+        provider: useVoice.provider,
+        emotion: STATE.settings.emotion || 'neutral',
+      }),
+    });
+    clearTimeout(timeoutId);
+    if (!r.ok) throw new Error('TTS unavailable');
+    const blob = await r.blob();
+    if (STATE.speakAbort !== ac) return; // cancelled or switched
+    const url = trackUrl(blob);
+    STATE.speakBlobUrl = url;
+    const audio = new Audio(url);
+    STATE.speakAudio = audio;
+    STATE.speakLoadingIdx = null;
+    STATE.speakingMsgIdx = idx;
+    renderChatMessages();
+
+    audio.onended = () => { if (STATE.speakAudio === audio) stopSpeakingReply(); };
+    audio.onerror = () => {
+      if (STATE.speakAudio === audio) {
+        stopSpeakingReply(false);
+        _speakWithBrowserSynthesis(clean, idx).catch(() => {
+          stopSpeakingReply();
+          toast('Could not play audio', 'error');
+        });
+      }
+    };
+    await audio.play();
+  } catch (e) {
+    clearTimeout(timeoutId);
+    if (STATE.speakAbort !== ac) return; // user explicitly pressed Stop
+    STATE.speakAbort = null;
+    try {
+      await _speakWithBrowserSynthesis(clean, idx);
+    } catch (_) {
+      stopSpeakingReply();
+      toast('Read aloud is unavailable in this browser', 'error');
+    }
+  }
 }
 
 function sendChatReplyToVoice(idx) {
@@ -1133,14 +1284,23 @@ function handlePhotoSelected(inp) {
       }
       const c = document.createElement('canvas');
       c.width = w; c.height = h;
-      c.getContext('2d').drawImage(img, 0, 0, w, h);
-      const dataUrl = c.toDataURL('image/jpeg', 0.82);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+      let dataUrl = c.toDataURL('image/jpeg', 0.80);
+      if (dataUrl.length > 600000) {
+        dataUrl = c.toDataURL('image/jpeg', 0.64);
+      }
       const b64 = dataUrl.split(',')[1];
       STATE.pendingPhoto = { dataUrl, b64, mime: 'image/jpeg', name: file.name };
       renderAttachments();
+      toast(`Photo attached (${Math.round((b64.length * 0.75) / 1024)} KB)`);
     };
+    img.onerror = () => toast('Could not read image file', 'error');
     img.src = reader.result;
   };
+  reader.onerror = () => toast('Could not load image file', 'error');
   reader.readAsDataURL(file);
 }
 
