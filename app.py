@@ -70,8 +70,15 @@ if not FFMPEG_EXE:
 HAS_FFMPEG = bool(FFMPEG_EXE and os.path.exists(FFMPEG_EXE))
 
 HASH_METHOD = "pbkdf2:sha256:260000"  # low RAM, safe for 512MB Render Free tier
-KEY_COOLDOWN_SEC = 300  # 5-minute in-memory cooldown on 429/401/error
+KEY_COOLDOWN_SEC = 60  # short 60s cooldown on 429 / rate-limit / timeout errors
+AUTH_COOLDOWN_SEC = 300  # 5-minute cooldown on 401/403 auth errors
 AI_REQ_TIMEOUT_SEC = 9  # fast failover so chat never stalls
+
+# Lightweight server-side TTS preview cache (prevents wasting Gemini TTS quota)
+PREVIEW_CACHE_DIR = os.environ.get("PREVIEW_CACHE_DIR") or "/tmp/tts_preview_cache"
+PREVIEW_CACHE_MAX_BYTES = 25 * 1024 * 1024  # 25 MB cap for Render Free tier
+PREVIEW_CACHE_MAX_FILES = 150
+os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
 
 # ================= CONSTANTS: VOICES, EMOTIONS, PERSONAS, MODELS =================
 GEMINI_VOICES_META = [
@@ -406,7 +413,7 @@ def _parse_retry_after(resp) -> int:
     try:
         ra = resp.headers.get("Retry-After", "").strip()
         if ra.isdigit():
-            return max(KEY_COOLDOWN_SEC, min(900, int(ra)))
+            return max(15, min(300, int(ra)))
     except Exception:
         pass
     return KEY_COOLDOWN_SEC
@@ -440,22 +447,26 @@ class KeyEntry:
     def mark_error(self, msg: str, status_code: Optional[int] = None, cooldown_sec: int = KEY_COOLDOWN_SEC):
         self.fail_count += 1
         self.last_error = (msg or "")[:160]
+        err_low = self.last_error.lower()
         is_rl = (
             status_code == 429
             or "429" in self.last_error
-            or "quota" in self.last_error.lower()
-            or "resource_exhausted" in self.last_error.lower()
+            or "quota" in err_low
+            or "rate" in err_low
+            or "resource_exhausted" in err_low
         )
-        cd = max(KEY_COOLDOWN_SEC, cooldown_sec or KEY_COOLDOWN_SEC)
-        if is_rl:
+        if status_code in (401, 403):
+            self.last_status = "auth_error"
+            cd = max(AUTH_COOLDOWN_SEC, int(cooldown_sec or 0))
+            self.cooldown_until = time.time() + cd
+        elif is_rl:
             self.rate_limit_count += 1
             self.last_status = "rate_limited"
-            self.cooldown_until = time.time() + cd
-        elif status_code in (401, 403):
-            self.last_status = "auth_error"
+            cd = max(15, int(cooldown_sec or KEY_COOLDOWN_SEC))
             self.cooldown_until = time.time() + cd
         else:
             self.last_status = "error"
+            cd = max(15, int(cooldown_sec or KEY_COOLDOWN_SEC))
             self.cooldown_until = time.time() + cd
 
     def to_public(self) -> Dict[str, Any]:
@@ -472,6 +483,10 @@ class KeyEntry:
         }
 
 
+def _split_env_list(val: str) -> List[str]:
+    return [p.strip() for p in re.split(r"[\n,;]+", val or "") if p.strip()]
+
+
 class KeyPoolManager:
     def __init__(self):
         self._lock = threading.Lock()
@@ -479,7 +494,7 @@ class KeyPoolManager:
         self.cloudflare: List[KeyEntry] = []
         self.openrouter: List[KeyEntry] = []
         self._idx = {"gemini": 0, "cloudflare": 0, "openrouter": 0}
-        # Shared cooldown cache by key hash so even per-user keys remember 5-min cooldown in memory
+        # Shared cooldown cache by key hash so even per-user keys remember cooldowns in memory
         self._cooldown_cache: Dict[str, float] = {}
         self.load_from_env()
 
@@ -492,14 +507,15 @@ class KeyPoolManager:
             "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_1", "OPENROUTER_API_KEY_2",
             "OPENROUTER_API_KEY_3", "OPENROUTER_API_KEYS",
         ]
-        cf_acc = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-        cf_tok = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
         with self._lock:
             self.gemini = self._collect(gem_vars, "Gemini Key")
             self.openrouter = self._collect(or_vars, "OpenRouter Key")
-            self.cloudflare = []
-            if cf_acc and cf_tok:
-                self.cloudflare.append(KeyEntry(key=cf_tok, label="Cloudflare AI", source="server", extra=cf_acc))
+            self.cloudflare = self._collect_cloudflare()
+            for prov, pool in (("gemini", self.gemini), ("cloudflare", self.cloudflare), ("openrouter", self.openrouter)):
+                if not pool:
+                    self._idx[prov] = 0
+                else:
+                    self._idx[prov] = self._idx.get(prov, 0) % len(pool)
 
     def _collect(self, names: List[str], friendly_prefix: str) -> List[KeyEntry]:
         out, seen = [], set()
@@ -508,13 +524,76 @@ class KeyPoolManager:
             raw = os.environ.get(n, "").strip()
             if not raw:
                 continue
-            for part in re.split(r"[\n,;]+", raw):
-                k = part.strip()
-                if not k or k in seen:
+            for k in _split_env_list(raw):
+                if k in seen:
                     continue
                 seen.add(k)
                 out.append(KeyEntry(key=k, label=f"{friendly_prefix} {idx}", source="server"))
                 idx += 1
+        return out
+
+    def _collect_cloudflare(self) -> List[KeyEntry]:
+        """Collect multiple Cloudflare Workers AI accounts/keys from env vars."""
+        out: List[KeyEntry] = []
+        seen: set = set()
+
+        def _add(acc: str, tok: str):
+            a = (acc or "").strip()
+            t = (tok or "").strip()
+            if not a or not t:
+                return
+            pair = (a, t)
+            if pair in seen:
+                return
+            seen.add(pair)
+            out.append(KeyEntry(key=t, label=f"Cloudflare AI {len(out) + 1}", source="server", extra=a))
+
+        # 1. CLOUDFLARE_ACCOUNTS_JSON: [{"account_id": "...", "api_token": "..."}, ...]
+        raw_json = os.environ.get("CLOUDFLARE_ACCOUNTS_JSON", "").strip()
+        if raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        if not isinstance(item, dict):
+                            continue
+                        acc = item.get("account_id") or item.get("account") or item.get("id") or ""
+                        tok = item.get("api_token") or item.get("api_key") or item.get("token") or item.get("key") or ""
+                        _add(str(acc), str(tok))
+            except Exception as e:
+                log.warning("Invalid CLOUDFLARE_ACCOUNTS_JSON ignored: %s", str(e)[:120])
+
+        # 2. Comma/newline/semicolon-separated CLOUDFLARE_API_KEYS / CLOUDFLARE_API_TOKENS + CLOUDFLARE_ACCOUNT_IDS
+        raw_keys = (
+            os.environ.get("CLOUDFLARE_API_KEYS", "").strip()
+            or os.environ.get("CLOUDFLARE_API_TOKENS", "").strip()
+        )
+        raw_accs = os.environ.get("CLOUDFLARE_ACCOUNT_IDS", "").strip()
+        if raw_keys:
+            keys_list = _split_env_list(raw_keys)
+            accs_list = _split_env_list(raw_accs)
+            single_acc = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
+            if not accs_list and single_acc:
+                accs_list = [single_acc]
+            if len(accs_list) == 1 and len(keys_list) > 1:
+                for tok in keys_list:
+                    _add(accs_list[0], tok)
+            else:
+                for acc, tok in zip(accs_list, keys_list):
+                    _add(acc, tok)
+
+        # 3. Single + numbered pairs: CLOUDFLARE_ACCOUNT_ID(_N) + CLOUDFLARE_API_TOKEN(_N) / CLOUDFLARE_API_KEY(_N)
+        for suffix in ("", "_1", "_2", "_3", "_4", "_5"):
+            acc = os.environ.get(f"CLOUDFLARE_ACCOUNT_ID{suffix}", "").strip()
+            tok = (
+                os.environ.get(f"CLOUDFLARE_API_TOKEN{suffix}", "").strip()
+                or os.environ.get(f"CLOUDFLARE_API_KEY{suffix}", "").strip()
+            )
+            if acc and tok:
+                _add(acc, tok)
+
         return out
 
     def _key_hash(self, provider: str, key: str, extra: str = "") -> str:
@@ -538,6 +617,7 @@ class KeyPoolManager:
         kh = self._key_hash(provider, entry.key, entry.extra)
         with self._lock:
             self._cooldown_cache[kh] = entry.cooldown_until
+        self.advance(provider, entry)
         log.warning("Key cooldown [%s / %s] %ds: %s", provider, entry.label, entry.cooldown_left(), msg[:110])
 
     def mark_entry_success(self, provider: str, entry: KeyEntry):
@@ -566,7 +646,7 @@ class KeyPoolManager:
         if provider == "cloudflare":
             if user_cf and user_cf[0] and user_cf[1]:
                 custom_entries.append(KeyEntry(key=user_cf[1], label="Your Cloudflare AI", source="user", extra=user_cf[0]))
-                seen.add(user_cf[1])
+                seen.add((user_cf[0], user_cf[1]))
         else:
             for i, uk in enumerate(user_keys or [], 1):
                 k = (uk or "").strip()
@@ -580,7 +660,10 @@ class KeyPoolManager:
             n = len(pool)
             rotated = [pool[(start_idx + i) % n] for i in range(n)] if n else []
 
-        combined = custom_entries + [e for e in rotated if e.key not in seen]
+        if provider == "cloudflare":
+            combined = custom_entries + [e for e in rotated if (e.extra, e.key) not in seen]
+        else:
+            combined = custom_entries + [e for e in rotated if e.key not in seen]
         healthy = [e for e in combined if not self._is_cached_cooling(provider, e)]
         if healthy:
             return healthy
@@ -1857,6 +1940,7 @@ def api_settings_status(
         "has_ffmpeg": HAS_FFMPEG,
         "ram_used_mb": round(vm.used / (1024 * 1024)),
         "ram_total_mb": round(vm.total / (1024 * 1024)),
+        "preview_cache": _preview_cache_stats(),
     }
 
 
@@ -2150,6 +2234,104 @@ def api_tts_plan(
     return {"chunks": chunks, "total": len(chunks), "provider": prov}
 
 
+# ================= SERVER-SIDE VOICE PREVIEW CACHE (ZERO-QUOTA REPLAY) =================
+_PREVIEW_CACHE_LOCK = threading.Lock()
+
+
+def _preview_cache_key(provider: str, voice_id: str, emotion_id: str, sample_text: str) -> str:
+    raw = f"{(provider or 'neural').lower()}::{voice_id}::{emotion_id or 'neutral'}::{(sample_text or '').strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _cleanup_preview_cache():
+    """Keep /tmp/tts_preview_cache safely within file count & byte caps for 512MB Render Free tier."""
+    try:
+        entries = []
+        total = 0
+        for name in os.listdir(PREVIEW_CACHE_DIR):
+            if not (name.endswith(".mp3") or name.endswith(".wav")):
+                continue
+            path = os.path.join(PREVIEW_CACHE_DIR, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            entries.append((st.st_mtime, st.st_size, path))
+            total += st.st_size
+        if len(entries) <= PREVIEW_CACHE_MAX_FILES and total <= PREVIEW_CACHE_MAX_BYTES:
+            return
+        entries.sort(key=lambda x: x[0])  # oldest first (LRU)
+        count = len(entries)
+        for _mtime, sz, path in entries:
+            if count <= PREVIEW_CACHE_MAX_FILES and total <= PREVIEW_CACHE_MAX_BYTES:
+                break
+            try:
+                os.remove(path)
+                count -= 1
+                total -= sz
+            except OSError:
+                pass
+    except Exception as e:
+        log.warning("Preview cache cleanup warning: %s", str(e)[:100])
+
+
+def _get_cached_preview(cache_key: str) -> Optional[Tuple[bytes, str]]:
+    with _PREVIEW_CACHE_LOCK:
+        for ext, mime in ((".mp3", "audio/mpeg"), (".wav", "audio/wav")):
+            path = os.path.join(PREVIEW_CACHE_DIR, f"{cache_key}{ext}")
+            if os.path.isfile(path):
+                try:
+                    data = open(path, "rb").read()
+                    if len(data) > 128:
+                        try:
+                            os.utime(path, None)  # bump LRU mtime
+                        except OSError:
+                            pass
+                        return data, mime
+                except OSError:
+                    continue
+    return None
+
+
+def _save_cached_preview(cache_key: str, data: bytes, ext: str):
+    if not data or len(data) <= 128:
+        return
+    ext = ".mp3" if ext == ".mp3" else ".wav"
+    dest = os.path.join(PREVIEW_CACHE_DIR, f"{cache_key}{ext}")
+    tmp_path = f"{dest}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with _PREVIEW_CACHE_LOCK:
+        try:
+            os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+            os.replace(tmp_path, dest)
+            _cleanup_preview_cache()
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            log.warning("Preview cache save warning: %s", str(e)[:100])
+
+
+def _preview_cache_stats() -> Dict[str, Any]:
+    files = 0
+    total = 0
+    try:
+        for name in os.listdir(PREVIEW_CACHE_DIR):
+            if not (name.endswith(".mp3") or name.endswith(".wav")):
+                continue
+            try:
+                total += os.path.getsize(os.path.join(PREVIEW_CACHE_DIR, name))
+                files += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return {"files": files, "size_kb": round(total / 1024, 1)}
+
+
 @app.post("/api/voice/preview")
 async def api_voice_preview(
     req: PreviewReq,
@@ -2161,7 +2343,6 @@ async def api_voice_preview(
     prov, vid = _resolve_strict_voice(req.voice_id, req.provider)
     emo_id = req.emotion or "neutral"
     emo = EMOTIONS_MAP.get(emo_id, EMOTIONS_MAP["neutral"])
-    log.info("[TTS:Preview] provider=%s voice=%s emotion=%s", prov, vid, emo_id)
 
     sample_text = (req.text or "").strip()[:140]
     if not sample_text:
@@ -2171,10 +2352,29 @@ async def api_voice_preview(
             meta = next((v for v in NEURAL_VOICES_META if v["id"] == vid), None)
             sample_text = meta["sample_text"] if meta else "Hello! I am ready to bring your script to life."
 
+    cache_key = _preview_cache_key(prov, vid, emo_id, sample_text)
+    cached = await asyncio.to_thread(_get_cached_preview, cache_key)
+    if cached:
+        c_bytes, c_mime = cached
+        log.info("[TTS:Preview:HIT] provider=%s voice=%s emotion=%s bytes=%d", prov, vid, emo_id, len(c_bytes))
+        return Response(
+            content=c_bytes,
+            media_type=c_mime,
+            headers={
+                "X-Voice-Used": vid,
+                "X-Preview-Cache": "HIT",
+                "Cache-Control": "public, max-age=86400",
+            },
+        )
+
+    log.info("[TTS:Preview:MISS] provider=%s voice=%s emotion=%s", prov, vid, emo_id)
+
     with tempfile.TemporaryDirectory() as td:
         if prov == "gemini":
             ukeys = extract_user_keys(request)
-            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"], skip_cooling=False)
+            cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"], skip_cooling=True)
+            if not cands:
+                cands = KEY_POOL.get_candidates("gemini", user_keys=ukeys["gemini"], skip_cooling=False)
             if not cands:
                 raise HTTPException(status_code=400, detail="Please add a Gemini key in Settings to preview Gemini voices.")
             prompt = f"Speak in this style: {emo['gemini_prompt']}. Read only:\n\n{sample_text}"
@@ -2198,14 +2398,44 @@ async def api_voice_preview(
             if HAS_FFMPEG:
                 ffmpeg_convert_and_master(wav_p, mp3_p, output_format="mp3")
                 with open(mp3_p, "rb") as f:
-                    return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": vid})
+                    audio_bytes = f.read()
+                await asyncio.to_thread(_save_cached_preview, cache_key, audio_bytes, ".mp3")
+                return Response(
+                    content=audio_bytes,
+                    media_type="audio/mpeg",
+                    headers={
+                        "X-Voice-Used": vid,
+                        "X-Preview-Cache": "MISS",
+                        "Cache-Control": "public, max-age=86400",
+                    },
+                )
             with open(wav_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/wav", headers={"X-Voice-Used": vid})
+                audio_bytes = f.read()
+            await asyncio.to_thread(_save_cached_preview, cache_key, audio_bytes, ".wav")
+            return Response(
+                content=audio_bytes,
+                media_type="audio/wav",
+                headers={
+                    "X-Voice-Used": vid,
+                    "X-Preview-Cache": "MISS",
+                    "Cache-Control": "public, max-age=86400",
+                },
+            )
         else:
             out_mp3 = os.path.join(td, "prev.mp3")
             used_voice = await synth_neural_chunk(sample_text, vid, emo_id, out_mp3)
             with open(out_mp3, "rb") as f:
-                return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": used_voice})
+                audio_bytes = f.read()
+            await asyncio.to_thread(_save_cached_preview, cache_key, audio_bytes, ".mp3")
+            return Response(
+                content=audio_bytes,
+                media_type="audio/mpeg",
+                headers={
+                    "X-Voice-Used": used_voice,
+                    "X-Preview-Cache": "MISS",
+                    "Cache-Control": "public, max-age=86400",
+                },
+            )
 
 
 @app.post("/api/tts/chunk")

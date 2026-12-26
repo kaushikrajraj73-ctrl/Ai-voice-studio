@@ -64,6 +64,7 @@ const STATE = {
 
   previewAudio: null,
   previewBlobUrl: null,
+  previewMemCache: new Map(), // cacheKey -> { blob, url, createdAt }
 
   editorClip: null, // { id?, title, blob, mimeType, duration, script, voiceId, voiceName, provider, emotion }
   editorPeaks: [],
@@ -334,6 +335,7 @@ function clearInMemorySessionUI() {
   stopSpeakingReply();
   dismissPlayer();
   stopPreviewAudio();
+  clearPreviewMemCache();
   stopEditorPreview();
   revokeAllUrls();
 
@@ -1497,43 +1499,113 @@ function chooseVoice(provider, id) {
   toast(`Selected ${v.name}`);
 }
 
+const PREVIEW_MEM_CACHE_MAX = 60;
+
+function hashText(str) {
+  const s = String(str || '').trim();
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function clearPreviewMemCache() {
+  if (!STATE.previewMemCache) return;
+  for (const entry of STATE.previewMemCache.values()) {
+    if (entry && entry.url) {
+      try { URL.revokeObjectURL(entry.url); } catch (_) {}
+    }
+  }
+  STATE.previewMemCache.clear();
+}
+
+function _rememberPreviewInMem(cacheKey, blob) {
+  if (!blob) return null;
+  if (STATE.previewMemCache.has(cacheKey)) {
+    const existing = STATE.previewMemCache.get(cacheKey);
+    // Refresh insertion order for LRU
+    STATE.previewMemCache.delete(cacheKey);
+    STATE.previewMemCache.set(cacheKey, existing);
+    return existing.url;
+  }
+  const url = URL.createObjectURL(blob);
+  STATE.previewMemCache.set(cacheKey, { blob, url, createdAt: Date.now() });
+  while (STATE.previewMemCache.size > PREVIEW_MEM_CACHE_MAX) {
+    const oldestKey = STATE.previewMemCache.keys().next().value;
+    const oldest = STATE.previewMemCache.get(oldestKey);
+    STATE.previewMemCache.delete(oldestKey);
+    if (oldest && oldest.url) {
+      try { URL.revokeObjectURL(oldest.url); } catch (_) {}
+    }
+  }
+  return url;
+}
+
 function stopPreviewAudio() {
   if (STATE.previewAudio) {
     try { STATE.previewAudio.pause(); } catch (_) {}
     STATE.previewAudio = null;
   }
-  if (STATE.previewBlobUrl) {
-    revokeUrl(STATE.previewBlobUrl);
-    STATE.previewBlobUrl = null;
-  }
+  // Do NOT revoke URLs held in STATE.previewMemCache — they are reused on replay
+  STATE.previewBlobUrl = null;
 }
 
-async function previewVoice(provider, voiceId, btnEl = null) {
+async function previewVoice(provider, voiceId, btnEl = null, sampleText = '') {
   stopPreviewAudio();
   const emotion = STATE.settings.emotion || 'neutral';
-  const cacheKey = `${provider}::${voiceId}::${emotion}`;
+  const cleanSample = String(sampleText || '').trim().slice(0, 140);
+  const voiceObj = (STATE.voices || []).find((v) => v.provider === provider && v.id === voiceId);
+  const sampleForKey = cleanSample || (voiceObj && voiceObj.sample_text) || (provider === 'gemini' ? 'नमस्ते! Hello, I am ready to narrate your script.' : 'default');
+  const cacheKey = `${provider}::${voiceId}::${emotion}::${hashText(sampleForKey)}`;
   const origTxt = btnEl ? btnEl.textContent : '';
   if (btnEl) { btnEl.disabled = true; btnEl.textContent = '...'; }
 
   try {
-    let blob = null;
-    const cached = await idbGet('previews', cacheKey);
-    if (cached && cached.blob) {
-      blob = cached.blob;
-    } else {
+    let url = null;
+    let fromCache = false;
+
+    // 1. Instant in-memory Map cache (0 API requests, 0 IndexedDB latency)
+    const memHit = STATE.previewMemCache.get(cacheKey);
+    if (memHit && memHit.url) {
+      url = _rememberPreviewInMem(cacheKey, memHit.blob);
+      fromCache = true;
+    }
+
+    // 2. Persistent per-user IndexedDB cache (0 API requests across refreshes)
+    if (!url) {
+      const cached = await idbGet('previews', cacheKey);
+      if (cached && cached.blob) {
+        url = _rememberPreviewInMem(cacheKey, cached.blob);
+        fromCache = true;
+      }
+    }
+
+    // 3. Backend /api/voice/preview (which also checks /tmp/tts_preview_cache before calling TTS)
+    if (!url) {
+      const payload = { voice_id: voiceId, provider, emotion };
+      if (cleanSample) payload.text = cleanSample;
       const r = await apiFetch('/api/voice/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ voice_id: voiceId, provider, emotion }),
+        body: JSON.stringify(payload),
       });
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
         throw new Error(err.detail || 'Preview failed');
       }
-      blob = await r.blob();
-      await idbPut('previews', { key: cacheKey, blob, createdAt: Date.now() });
+      fromCache = (r.headers.get('X-Preview-Cache') || '').toUpperCase() === 'HIT';
+      const blob = await r.blob();
+      await idbPut('previews', { key: cacheKey, blob, voiceId, provider, emotion, createdAt: Date.now() });
+      url = _rememberPreviewInMem(cacheKey, blob);
     }
-    const url = trackUrl(blob);
+
+    if (btnEl) {
+      btnEl.title = fromCache
+        ? 'Instant preview from cache (0 API calls)'
+        : 'Preview cached for instant future replay';
+    }
     STATE.previewBlobUrl = url;
     const audio = new Audio(url);
     STATE.previewAudio = audio;
