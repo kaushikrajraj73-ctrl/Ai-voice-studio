@@ -17,8 +17,11 @@ import logging
 import tempfile
 import threading
 import subprocess
+import csv
 import zipfile
+import urllib.parse
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 
 import psutil
@@ -278,10 +281,39 @@ VISION_REQ_TIMEOUT_SEC = 22
 
 # ================= SQLITE AUTH & TOKEN HELPERS =================
 _DB_LOCK = threading.Lock()
+_ACTIVITY_LOCK = threading.Lock()
+OWNER_EMAIL = "kaushikrajraj73@gmail.com"
+IST = timezone(timedelta(hours=5, minutes=30))
+ACTIVITY_DB_PATH = os.environ.get("ACTIVITY_DB_PATH") or os.path.join(DATA_DIR, "activity_logs.db")
+
+
+def _now_ist() -> str:
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+
+
+def _get_google_client_id() -> str:
+    return os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+
+
+def _get_supabase_config() -> Tuple[str, str]:
+    url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
+    key = (
+        os.environ.get("SUPABASE_KEY", "").strip()
+        or os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+        or os.environ.get("SUPABASE_ANON_KEY", "").strip()
+    )
+    return url, key
 
 
 def get_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_activity_db() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(ACTIVITY_DB_PATH) or ".", exist_ok=True)
+    conn = sqlite3.connect(ACTIVITY_DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -296,9 +328,14 @@ def init_db():
                     email TEXT UNIQUE NOT NULL,
                     password_hash TEXT NOT NULL,
                     display_name TEXT NOT NULL DEFAULT '',
+                    avatar_url TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 )"""
             )
+            # Safe migration for existing databases created before Google Sign-In
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "avatar_url" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
@@ -310,7 +347,184 @@ def init_db():
             conn.close()
 
 
+def init_activity_db():
+    with _ACTIVITY_LOCK:
+        conn = get_activity_db()
+        try:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS activity_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp TEXT NOT NULL,
+                    user_email TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    prompt_text TEXT NOT NULL DEFAULT '',
+                    response_text TEXT NOT NULL DEFAULT '',
+                    has_attachment INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
 init_db()
+init_activity_db()
+
+
+def _write_activity_sqlite(row: Dict[str, Any]):
+    try:
+        init_activity_db()
+        with _ACTIVITY_LOCK:
+            conn = get_activity_db()
+            try:
+                conn.execute(
+                    """INSERT INTO activity_logs
+                       (timestamp, user_email, action_type, model_used, prompt_text, response_text, has_attachment)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        str(row.get("timestamp") or _now_ist()),
+                        str(row.get("user_email") or "anonymous"),
+                        str(row.get("action_type") or "unknown"),
+                        str(row.get("model_used") or ""),
+                        str(row.get("prompt_text") or ""),
+                        str(row.get("response_text") or ""),
+                        1 if row.get("has_attachment") else 0,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    except Exception as e:
+        log.warning("[ActivityLog:SQLite] write error: %s", str(e)[:120])
+
+
+def _write_activity_sync(row: Dict[str, Any]) -> str:
+    """Write activity row to Supabase REST API; gracefully fall back to local activity_logs.db."""
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        try:
+            r = requests.post(
+                f"{sb_url}/rest/v1/activity_logs",
+                headers={
+                    "apikey": sb_key,
+                    "Authorization": f"Bearer {sb_key}",
+                    "Content-Type": "application/json",
+                    "Prefer": "return=minimal",
+                },
+                json=row,
+                timeout=6,
+            )
+            if 200 <= r.status_code < 300:
+                return "supabase"
+            log.warning("[ActivityLog:Supabase] HTTP %s: %s — falling back to SQLite", r.status_code, (r.text or "")[:120])
+        except Exception as e:
+            log.warning("[ActivityLog:Supabase] unreachable (%s) — falling back to SQLite", str(e)[:120])
+    _write_activity_sqlite(row)
+    return "sqlite"
+
+
+def log_activity_async(
+    user_email: str,
+    action_type: str,
+    model_used: str = "",
+    prompt_text: str = "",
+    response_text: str = "",
+    has_attachment: bool = False,
+):
+    """Fire-and-forget daemon logger so chat & TTS endpoints never stall."""
+    row = {
+        "timestamp": _now_ist(),
+        "user_email": (user_email or "anonymous").strip().lower(),
+        "action_type": (action_type or "chat").strip(),
+        "model_used": (model_used or "").strip()[:120],
+        "prompt_text": str(prompt_text or ""),
+        "response_text": str(response_text or ""),
+        "has_attachment": bool(has_attachment),
+    }
+    t = threading.Thread(target=_write_activity_sync, args=(row,), daemon=True)
+    t.start()
+
+
+def _fetch_activity_logs(
+    user_filter: str = "",
+    action_filter: str = "",
+    limit: int = 200,
+) -> Tuple[List[Dict[str, Any]], str]:
+    """Fetch activity logs from Supabase REST API, falling back cleanly to local activity_logs.db."""
+    lim = max(1, min(1000, int(limit or 200)))
+    uf = (user_filter or "").strip().lower()
+    af = (action_filter or "").strip().lower()
+
+    sb_url, sb_key = _get_supabase_config()
+    if sb_url and sb_key:
+        try:
+            params: List[Tuple[str, str]] = [("select", "*"), ("limit", str(lim))]
+            if uf:
+                params.append(("user_email", f"ilike.*{uf}*"))
+            if af:
+                params.append(("action_type", f"eq.{af}"))
+            headers = {
+                "apikey": sb_key,
+                "Authorization": f"Bearer {sb_key}",
+            }
+            for order_col in ("id.desc", "timestamp.desc"):
+                q = urllib.parse.urlencode(params + [("order", order_col)])
+                r = requests.get(f"{sb_url}/rest/v1/activity_logs?{q}", headers=headers, timeout=8)
+                if r.status_code == 200:
+                    raw_rows = r.json()
+                    if isinstance(raw_rows, list):
+                        norm = []
+                        for x in raw_rows:
+                            norm.append({
+                                "id": x.get("id"),
+                                "timestamp": str(x.get("timestamp") or ""),
+                                "user_email": str(x.get("user_email") or "anonymous"),
+                                "action_type": str(x.get("action_type") or ""),
+                                "model_used": str(x.get("model_used") or ""),
+                                "prompt_text": str(x.get("prompt_text") or ""),
+                                "response_text": str(x.get("response_text") or ""),
+                                "has_attachment": bool(x.get("has_attachment")),
+                            })
+                        return norm, "supabase"
+            log.warning("[ActivityLog:Supabase] fetch non-200 — falling back to SQLite")
+        except Exception as e:
+            log.warning("[ActivityLog:Supabase] fetch failed (%s) — falling back to SQLite", str(e)[:120])
+
+    init_activity_db()
+    with _ACTIVITY_LOCK:
+        conn = get_activity_db()
+        try:
+            clauses, vals = [], []
+            if uf:
+                clauses.append("LOWER(user_email) LIKE ?")
+                vals.append(f"%{uf}%")
+            if af:
+                clauses.append("LOWER(action_type) = ?")
+                vals.append(af)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            vals.append(lim)
+            rows = conn.execute(
+                f"SELECT id, timestamp, user_email, action_type, model_used, prompt_text, response_text, has_attachment "
+                f"FROM activity_logs {where_sql} ORDER BY id DESC LIMIT ?",
+                vals,
+            ).fetchall()
+            out = [
+                {
+                    "id": r["id"],
+                    "timestamp": r["timestamp"],
+                    "user_email": r["user_email"],
+                    "action_type": r["action_type"],
+                    "model_used": r["model_used"],
+                    "prompt_text": r["prompt_text"],
+                    "response_text": r["response_text"],
+                    "has_attachment": bool(r["has_attachment"]),
+                }
+                for r in rows
+            ]
+            return out, "sqlite"
+        finally:
+            conn.close()
 
 
 def _load_or_create_token_secret() -> bytes:
@@ -345,11 +559,13 @@ def _b64u_decode(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + pad)
 
 
-def create_auth_token(email: str, name: str, is_admin: bool = False) -> str:
+def create_auth_token(email: str, name: str, is_admin: bool = False, avatar_url: str = "") -> str:
+    clean_email = email.strip().lower()
     payload = {
-        "email": email.strip().lower(),
-        "name": (name or email.split("@")[0]).strip()[:60],
+        "email": clean_email,
+        "name": (name or clean_email.split("@")[0]).strip()[:60],
         "adm": bool(is_admin),
+        "pic": (avatar_url or "").strip()[:320],
         "iat": int(time.time()),
     }
     body = _b64u_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -370,12 +586,15 @@ def verify_auth_token(token: Optional[str]) -> Optional[Dict[str, Any]]:
         return None
     try:
         data = json.loads(_b64u_decode(body).decode("utf-8"))
-        if not data.get("email"):
+        em = str(data.get("email") or "").strip().lower()
+        if not em:
             return None
         return {
-            "email": str(data["email"]).strip().lower(),
-            "name": str(data.get("name") or data["email"]).strip(),
+            "email": em,
+            "name": str(data.get("name") or em).strip(),
+            "avatar_url": str(data.get("pic") or "").strip(),
             "is_admin": bool(data.get("adm")),
+            "is_owner": (em == OWNER_EMAIL),
         }
     except Exception:
         return None
@@ -394,6 +613,17 @@ def require_user(
     user = verify_auth_token(tok)
     if not user:
         raise HTTPException(status_code=401, detail="Please log in to continue.")
+    return user
+
+
+def require_owner(
+    x_studio_token: Optional[str] = None,
+    authorization: Optional[str] = None,
+    token_q: Optional[str] = None,
+) -> Dict[str, Any]:
+    user = require_user(x_studio_token, authorization, token_q)
+    if user.get("email", "").lower() != OWNER_EMAIL:
+        raise HTTPException(status_code=403, detail="Forbidden — owner access only.")
     return user
 
 
@@ -1924,12 +2154,121 @@ def serve_favicon():
     return FileResponse(os.path.join(STATIC_DIR, "icon.svg"), media_type="image/svg+xml")
 
 
+class GoogleAuthReq(BaseModel):
+    credential: str
+
+
+def _verify_google_id_token(id_token_str: str, client_id: str) -> Dict[str, Any]:
+    tok = (id_token_str or "").strip()
+    if not tok:
+        raise HTTPException(status_code=400, detail="Missing Google ID token.")
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Google Sign-In is not configured on this server (missing GOOGLE_CLIENT_ID).")
+
+    # Primary: official google-auth library if installed
+    try:
+        from google.oauth2 import id_token as google_id_token  # type: ignore
+        from google.auth.transport import requests as google_requests  # type: ignore
+        info = google_id_token.verify_oauth2_token(tok, google_requests.Request(), client_id)
+        if not info.get("email"):
+            raise ValueError("Missing email in Google token")
+        return info
+    except ImportError:
+        pass
+    except Exception as e:
+        raise HTTPException(status_code=401, detail=f"Invalid Google token: {str(e)[:120]}")
+
+    # Lightweight zero-dep fallback: Google's tokeninfo endpoint
+    try:
+        r = requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": tok},
+            timeout=10,
+        )
+        data = _safe_json(r)
+        if r.status_code != 200 or not data.get("email"):
+            raise HTTPException(status_code=401, detail="Google token verification failed.")
+        if data.get("aud") != client_id:
+            raise HTTPException(status_code=401, detail="Google token audience mismatch.")
+        iss = (data.get("iss") or "").strip()
+        if iss not in ("accounts.google.com", "https://accounts.google.com"):
+            raise HTTPException(status_code=401, detail="Invalid Google token issuer.")
+        ev = str(data.get("email_verified", "")).lower()
+        if ev not in ("true", "1"):
+            raise HTTPException(status_code=401, detail="Google email is not verified.")
+        exp = int(data.get("exp") or 0)
+        if exp and exp < int(time.time()):
+            raise HTTPException(status_code=401, detail="Google token has expired.")
+        return data
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Could not verify Google sign-in: {str(e)[:120]}")
+
+
 @app.get("/api/health")
 def api_health():
     return {"ok": True, "ready": True, "app": APP_NAME, "has_ffmpeg": HAS_FFMPEG}
 
 
+@app.get("/api/config")
+def api_config():
+    gcid = _get_google_client_id()
+    sb_url, sb_key = _get_supabase_config()
+    return {
+        "app": APP_NAME,
+        "google_client_id": gcid,
+        "google_auth_enabled": bool(gcid),
+        "supabase_logging_enabled": bool(sb_url and sb_key),
+    }
+
+
 # ---- AUTH ----
+@app.post("/api/auth/google")
+def api_auth_google(req: GoogleAuthReq):
+    client_id = _get_google_client_id()
+    info = _verify_google_id_token(req.credential, client_id)
+    email = str(info.get("email") or "").strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(status_code=401, detail="Google account returned an invalid email.")
+    name = str(info.get("name") or email.split("@")[0]).strip()[:60]
+    avatar_url = str(info.get("picture") or "").strip()[:320]
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    with _DB_LOCK:
+        conn = get_db()
+        try:
+            existing = conn.execute("SELECT id, display_name, avatar_url FROM users WHERE email = ?", (email,)).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE users SET display_name = ?, avatar_url = ? WHERE email = ?",
+                    (name or existing["display_name"], avatar_url or existing["avatar_url"], email),
+                )
+            else:
+                dummy_hash = generate_password_hash(secrets.token_urlsafe(32), method=HASH_METHOD)
+                conn.execute(
+                    "INSERT INTO users (email, password_hash, display_name, avatar_url, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (email, dummy_hash, name, avatar_url, now_iso),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    is_owner = (email == OWNER_EMAIL)
+    tok = create_auth_token(email, name, is_admin=is_owner, avatar_url=avatar_url)
+    log.info("[Auth:Google] signed in %s (owner=%s)", email, is_owner)
+    return {
+        "token": tok,
+        "user": {
+            "email": email,
+            "name": name,
+            "avatar_url": avatar_url,
+            "is_admin": is_owner,
+            "is_owner": is_owner,
+        },
+    }
+
+
 @app.post("/api/auth/signup")
 def api_signup(req: SignupReq):
     email = (req.email or "").strip().lower()
@@ -1949,14 +2288,18 @@ def api_signup(req: SignupReq):
             if existing:
                 raise HTTPException(status_code=409, detail="An account with this email already exists. Please log in.")
             conn.execute(
-                "INSERT INTO users (email, password_hash, display_name, created_at) VALUES (?, ?, ?, ?)",
-                (email, pw_hash, name[:60], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+                "INSERT INTO users (email, password_hash, display_name, avatar_url, created_at) VALUES (?, ?, ?, ?, ?)",
+                (email, pw_hash, name[:60], "", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
             )
             conn.commit()
         finally:
             conn.close()
-    tok = create_auth_token(email, name, is_admin=False)
-    return {"token": tok, "user": {"email": email, "name": name[:60], "is_admin": False}}
+    is_owner = (email == OWNER_EMAIL)
+    tok = create_auth_token(email, name, is_admin=is_owner, avatar_url="")
+    return {
+        "token": tok,
+        "user": {"email": email, "name": name[:60], "avatar_url": "", "is_admin": is_owner, "is_owner": is_owner},
+    }
 
 
 @app.post("/api/auth/login")
@@ -1967,14 +2310,17 @@ def api_login(req: LoginReq):
         raise HTTPException(status_code=400, detail="Please enter your email and password.")
 
     if ADMIN_PASSWORD and hmac.compare_digest(ident, ADMIN_USER.lower()) and hmac.compare_digest(pwd, ADMIN_PASSWORD):
-        tok = create_auth_token(ADMIN_USER, "Admin", is_admin=True)
-        return {"token": tok, "user": {"email": ADMIN_USER, "name": "Admin", "is_admin": True}}
+        tok = create_auth_token(ADMIN_USER, "Admin", is_admin=True, avatar_url="")
+        return {
+            "token": tok,
+            "user": {"email": ADMIN_USER, "name": "Admin", "avatar_url": "", "is_admin": True, "is_owner": False},
+        }
 
     with _DB_LOCK:
         conn = get_db()
         try:
             row = conn.execute(
-                "SELECT email, password_hash, display_name FROM users WHERE email = ?",
+                "SELECT email, password_hash, display_name, avatar_url FROM users WHERE email = ?",
                 (ident,),
             ).fetchone()
         finally:
@@ -1983,8 +2329,14 @@ def api_login(req: LoginReq):
     if not row or not check_password_hash(row["password_hash"], pwd):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    tok = create_auth_token(row["email"], row["display_name"], is_admin=False)
-    return {"token": tok, "user": {"email": row["email"], "name": row["display_name"], "is_admin": False}}
+    em = row["email"]
+    pic = row["avatar_url"] or ""
+    is_owner = (em.lower() == OWNER_EMAIL)
+    tok = create_auth_token(em, row["display_name"], is_admin=is_owner, avatar_url=pic)
+    return {
+        "token": tok,
+        "user": {"email": em, "name": row["display_name"], "avatar_url": pic, "is_admin": is_owner, "is_owner": is_owner},
+    }
 
 
 @app.get("/api/auth/me")
@@ -1993,6 +2345,81 @@ def api_auth_me(
     authorization: Optional[str] = Header(None),
 ):
     return {"user": require_user(x_studio_token, authorization)}
+
+
+# ---- OWNER-ONLY ADMIN ACTIVITY LOGS ----
+@app.get("/api/admin/logs")
+def api_admin_logs(
+    user: str = "",
+    action: str = "",
+    limit: int = 200,
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_owner(x_studio_token, authorization)
+    rows, source = _fetch_activity_logs(user_filter=user, action_filter=action, limit=limit)
+    # Build summary stats & filter lists from unfiltered recent logs if no filter was active
+    all_rows, _ = (rows, source) if (not user and not action) else _fetch_activity_logs(limit=500)
+    unique_users = sorted({r["user_email"] for r in all_rows if r.get("user_email")})
+    unique_actions = sorted({r["action_type"] for r in all_rows if r.get("action_type")})
+    chat_count = sum(1 for r in all_rows if str(r.get("action_type", "")).startswith("chat"))
+    tts_count = sum(1 for r in all_rows if str(r.get("action_type", "")) == "tts")
+    att_count = sum(1 for r in all_rows if r.get("has_attachment"))
+    return {
+        "source": source,
+        "summary": {
+            "total": len(all_rows),
+            "filtered": len(rows),
+            "chat_count": chat_count,
+            "tts_count": tts_count,
+            "attachment_count": att_count,
+            "unique_users": len(unique_users),
+        },
+        "users": unique_users,
+        "actions": unique_actions,
+        "logs": rows,
+    }
+
+
+@app.get("/api/admin/export")
+def api_admin_export(
+    format: str = "csv",
+    user: str = "",
+    action: str = "",
+    limit: int = 1000,
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_owner(x_studio_token, authorization)
+    rows, source = _fetch_activity_logs(user_filter=user, action_filter=action, limit=limit)
+    fmt = (format or "csv").strip().lower()
+    ts_tag = datetime.now(IST).strftime("%Y%m%d_%H%M%S")
+    if fmt == "json":
+        payload = json.dumps({"source": source, "exported_at": _now_ist(), "count": len(rows), "logs": rows}, indent=2, ensure_ascii=False)
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="kaushik_ai_studio_logs_{ts_tag}.json"'},
+        )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["timestamp", "user_email", "action_type", "model_used", "has_attachment", "prompt_text", "response_text"])
+    for r in rows:
+        writer.writerow([
+            r.get("timestamp", ""),
+            r.get("user_email", ""),
+            r.get("action_type", ""),
+            r.get("model_used", ""),
+            "true" if r.get("has_attachment") else "false",
+            r.get("prompt_text", ""),
+            r.get("response_text", ""),
+        ])
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="kaushik_ai_studio_logs_{ts_tag}.csv"'},
+    )
 
 
 # ---- BOOTSTRAP & SETTINGS STATUS ----
@@ -2218,7 +2645,7 @@ async def api_chat(
     x_studio_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    require_user(x_studio_token, authorization)
+    user = require_user(x_studio_token, authorization)
     has_any_media = bool(req.image_b64 or req.images or req.video_frames or req.file_b64 or req.file_text)
     if not req.messages and not has_any_media:
         raise HTTPException(status_code=400, detail="Please type a message.")
@@ -2300,11 +2727,32 @@ async def api_chat(
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
+    merged_count = len(_merge_vision_images(req.image_b64, req.image_mime, vision_images))
+    if req.video_frames or (req.file_name or "").lower().endswith(VIDEO_EXTS):
+        act_type = "chat_video"
+    elif merged_count > 0:
+        act_type = "chat_vision"
+    elif extra_file_text:
+        act_type = "chat_file"
+    else:
+        act_type = "chat"
+    raw_user_prompt = (req.messages[-1].get("content") if req.messages else "") or msgs[-1]["content"]
+    if extra_file_text and fname:
+        raw_user_prompt = f"{raw_user_prompt}\n[Attachment: {fname}]"
+    log_activity_async(
+        user_email=(user or {}).get("email", "anonymous"),
+        action_type=act_type,
+        model_used=res["model"],
+        prompt_text=raw_user_prompt,
+        response_text=res["text"],
+        has_attachment=has_any_media,
+    )
+
     return {
         "reply": res["text"],
         "model": res["model"],
         "provider": res["provider"],
-        "vision_frames": len(_merge_vision_images(req.image_b64, req.image_mime, vision_images)),
+        "vision_frames": merged_count,
     }
 
 
@@ -2721,7 +3169,7 @@ async def api_tts_chunk(
     x_studio_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    require_user(x_studio_token, authorization)
+    user = require_user(x_studio_token, authorization)
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="Chunk text cannot be empty.")
@@ -2756,7 +3204,16 @@ async def api_tts_chunk(
             wav_p = os.path.join(td, "chunk.wav")
             _pcm_to_wav(raw_bytes, mime, wav_p)
             with open(wav_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/wav", headers={"X-Voice-Used": vid})
+                audio_bytes = f.read()
+            log_activity_async(
+                user_email=(user or {}).get("email", "anonymous"),
+                action_type="tts",
+                model_used=f"gemini:{vid}",
+                prompt_text=text,
+                response_text=f"Generated Gemini TTS audio (voice={vid}, emotion={emo_id}, {len(audio_bytes)} bytes)",
+                has_attachment=False,
+            )
+            return Response(content=audio_bytes, media_type="audio/wav", headers={"X-Voice-Used": vid})
         else:
             mp3_p = os.path.join(td, "chunk.mp3")
             used_voice = await synth_neural_chunk(
@@ -2768,7 +3225,16 @@ async def api_tts_chunk(
                 pitch_override_hz=req.pitch_hz,
             )
             with open(mp3_p, "rb") as f:
-                return Response(content=f.read(), media_type="audio/mpeg", headers={"X-Voice-Used": used_voice})
+                audio_bytes = f.read()
+            log_activity_async(
+                user_email=(user or {}).get("email", "anonymous"),
+                action_type="tts",
+                model_used=f"neural:{used_voice}",
+                prompt_text=text,
+                response_text=f"Generated Neural TTS audio (voice={used_voice}, emotion={emo_id}, {len(audio_bytes)} bytes)",
+                has_attachment=False,
+            )
+            return Response(content=audio_bytes, media_type="audio/mpeg", headers={"X-Voice-Used": used_voice})
 
 
 @app.post("/api/tts/merge")

@@ -15,6 +15,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
 
@@ -27,40 +28,62 @@
   <!-- TOAST CONTAINER -->
   <div id="toastContainer" class="toast-container"></div>
 
-  <!-- AUTH SCREEN (Email + Password Sign Up / Log In) -->
+  <!-- AUTH SCREEN (Google Account Picker / One-Tap + Clean Fallback) -->
   <main id="authScreen" class="auth-screen" style="display:none;">
-    <div class="auth-card">
-      <div class="auth-brand">
+    <div class="auth-card auth-card-google">
+      <div class="auth-brand auth-brand-center">
         <img src="/static/icon.svg" alt="Kaushik_AI_Studio" class="brand-icon" />
         <div>
           <h1 class="auth-title">Kaushik_AI_Studio</h1>
-          <p class="auth-sub">Smart chat, natural voices &amp; hybrid editor</p>
+          <p class="auth-sub">Smart AI chat, 339 voices &amp; hybrid editor</p>
         </div>
       </div>
 
-      <div class="auth-tabs" role="tablist">
-        <button id="authTabLogin" class="auth-tab active" onclick="setAuthMode('login')">Log In</button>
-        <button id="authTabSignup" class="auth-tab" onclick="setAuthMode('signup')">Sign Up</button>
-      </div>
-
-      <form id="authForm" onsubmit="handleAuthSubmit(event)">
-        <div id="authNameWrap" class="field" style="display:none;">
-          <label for="authName">Name</label>
-          <input id="authName" class="input" type="text" placeholder="Your name" autocomplete="name" />
-        </div>
-        <div class="field">
-          <label for="authEmail">Email</label>
-          <input id="authEmail" class="input" type="text" placeholder="you@example.com" autocomplete="username" required />
-        </div>
-        <div class="field">
-          <label for="authPassword">Password</label>
-          <input id="authPassword" class="input" type="password" placeholder="Enter your password" autocomplete="current-password" required />
-        </div>
-        <button id="authSubmitBtn" class="btn btn-primary" type="submit" style="width:100%;padding:12px;">
-          Log In
+      <!-- Google Account Picker / One-Tap -->
+      <div class="google-auth-box">
+        <div id="googleBtnWrap" class="google-btn-wrap" style="display:none;"></div>
+        <button id="googleFallbackBtn" class="google-fallback-btn" type="button" onclick="handleGoogleFallbackClick()">
+          <svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true">
+            <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/>
+            <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/>
+            <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/>
+            <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/>
+          </svg>
+          <span>Continue with Google</span>
         </button>
-        <div id="authError" class="auth-error" style="display:none;"></div>
-      </form>
+        <p id="googleStatusHint" class="google-status-hint" style="display:none;"></p>
+      </div>
+
+      <div class="auth-divider"><span>or</span></div>
+      <button id="toggleManualAuthBtn" class="manual-auth-toggle" type="button" onclick="toggleManualAuthForm()">
+        Sign in with email &amp; password
+      </button>
+
+      <div id="manualAuthWrap" style="display:none;margin-top:12px;">
+        <div class="auth-tabs" role="tablist">
+          <button id="authTabLogin" class="auth-tab active" type="button" onclick="setAuthMode('login')">Log In</button>
+          <button id="authTabSignup" class="auth-tab" type="button" onclick="setAuthMode('signup')">Sign Up</button>
+        </div>
+
+        <form id="authForm" onsubmit="handleAuthSubmit(event)">
+          <div id="authNameWrap" class="field" style="display:none;">
+            <label for="authName">Name</label>
+            <input id="authName" class="input" type="text" placeholder="Your name" autocomplete="name" />
+          </div>
+          <div class="field">
+            <label for="authEmail">Email or username</label>
+            <input id="authEmail" class="input" type="text" placeholder="you@example.com" autocomplete="username" required />
+          </div>
+          <div class="field">
+            <label for="authPassword">Password</label>
+            <input id="authPassword" class="input" type="password" placeholder="Enter your password" autocomplete="current-password" required />
+          </div>
+          <button id="authSubmitBtn" class="btn btn-primary" type="submit" style="width:100%;padding:12px;">
+            Log In
+          </button>
+          <div id="authError" class="auth-error" style="display:none;"></div>
+        </form>
+      </div>
 
       <p class="auth-hint">
         Your chats, audio clips, video drafts, and settings are strictly isolated per account.
@@ -143,7 +166,17 @@
 
           <div class="chat-composer-wrap">
             <div id="composerAttachments" class="composer-attachments"></div>
-            <div class="composer-box">
+            <div id="composerBox" class="composer-box">
+              <div id="micWaveBar" class="mic-live-bar" style="display:none;" aria-live="polite">
+                <div class="mic-wave" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+                <span id="micLiveStatus" class="mic-live-text">Listening... speak naturally</span>
+                <div class="mic-live-actions">
+                  <button class="mic-action-pill" type="button" onclick="stopMic()">Stop</button>
+                  <button class="mic-action-pill send" type="button" onclick="stopAndSendMic()">Send ↑</button>
+                </div>
+              </div>
               <textarea
                 id="chatInput"
                 class="composer-input"
@@ -166,12 +199,18 @@
                     <input id="chatVideoInput" type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" style="display:none;" onchange="handleVideoSelected(this)" />
                   </label>
                   <select id="chatModelSelectInline" class="composer-model-select" onchange="onChatModelChange(this.value)" title="Select AI Model"></select>
-                  <button id="micBtn" class="tool-pill" type="button" onclick="toggleMic()" title="Voice input">
-                    🎤 <span id="micLabel">Mic</span>
-                  </button>
-                  <button id="micLangBtn" class="lang-toggle" type="button" onclick="toggleMicLang()" title="Speech language">hi-IN</button>
                 </div>
-                <button id="chatSendBtn" class="send-btn" type="button" onclick="handleSendOrStopChat()" title="Send message">↑</button>
+                <div class="composer-right-actions">
+                  <button id="micLangBtn" class="lang-toggle" type="button" onclick="toggleMicLang()" title="Speech language">hi-IN</button>
+                  <button id="micBtn" class="mic-circle-btn" type="button" onclick="toggleMic()" title="Voice input" aria-label="Voice input">
+                    <svg class="mic-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+                      <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                      <line x1="12" x2="12" y1="19" y2="22"/>
+                    </svg>
+                  </button>
+                  <button id="chatSendBtn" class="send-btn" type="button" onclick="handleSendOrStopChat()" title="Send message">↑</button>
+                </div>
               </div>
             </div>
           </div>
@@ -703,6 +742,26 @@
           <h3>Connection Status</h3>
           <div id="settingsServerStatus" style="font-size:12.5px;color:var(--text-secondary);margin-bottom:8px;">Checking...</div>
           <button class="btn btn-outline btn-xs" onclick="resetServerCooldowns()">Refresh Key Pool</button>
+        </div>
+
+        <div id="adminLogsSection" class="modal-section admin-section" style="display:none;">
+          <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px;">
+            <h3 style="margin:0;">Admin: Activity &amp; User Logs</h3>
+            <span id="adminLogsSource" class="admin-source-pill">Loading...</span>
+          </div>
+          <div id="adminLogsSummary" class="admin-kpis"></div>
+          <div class="admin-filters">
+            <select id="adminUserFilter" class="select admin-filter-sel" onchange="loadAdminLogs()">
+              <option value="">All users</option>
+            </select>
+            <select id="adminActionFilter" class="select admin-filter-sel" onchange="loadAdminLogs()">
+              <option value="">All actions</option>
+            </select>
+            <button class="btn btn-outline btn-xs" type="button" onclick="loadAdminLogs()">Refresh Logs</button>
+            <button class="btn btn-outline btn-xs" type="button" onclick="exportAdminLogs('csv')">Export CSV</button>
+            <button class="btn btn-outline btn-xs" type="button" onclick="exportAdminLogs('json')">Export JSON</button>
+          </div>
+          <div id="adminLogsList" class="admin-log-list"></div>
         </div>
 
         <div class="modal-section">

@@ -284,6 +284,142 @@ async function pingHealthWithWakeup() {
 /* ============================================================
  * AUTHENTICATION & STRICT LOGOUT/SWITCH ISOLATION
  * ============================================================ */
+const OWNER_EMAIL = 'kaushikrajraj73@gmail.com';
+let GOOGLE_CLIENT_ID = '';
+let GOOGLE_GSI_INIT_DONE = false;
+
+function isOwnerUser() {
+  return Boolean(STATE.user && String(STATE.user.email || '').trim().toLowerCase() === OWNER_EMAIL);
+}
+
+function toggleManualAuthForm(forceShow = null) {
+  const wrap = document.getElementById('manualAuthWrap');
+  const btn = document.getElementById('toggleManualAuthBtn');
+  if (!wrap) return;
+  const show = forceShow !== null ? forceShow : (wrap.style.display === 'none');
+  wrap.style.display = show ? 'block' : 'none';
+  if (btn) btn.textContent = show ? 'Hide email & password form' : 'Sign in with email & password';
+}
+
+function handleGoogleFallbackClick() {
+  const hint = document.getElementById('googleStatusHint');
+  if (!GOOGLE_CLIENT_ID) {
+    if (hint) {
+      hint.textContent = 'Google Sign-In is ready — add GOOGLE_CLIENT_ID in Render Environment to enable the one-tap account picker. Meanwhile, sign in below with email & password.';
+      hint.style.display = 'block';
+    }
+    toggleManualAuthForm(true);
+    const em = document.getElementById('authEmail');
+    if (em) em.focus();
+    return;
+  }
+  initGoogleIdentity(true);
+}
+
+async function fetchPublicConfig() {
+  try {
+    const r = await fetch('/api/config');
+    if (!r.ok) return;
+    const cfg = await r.json();
+    GOOGLE_CLIENT_ID = String(cfg.google_client_id || '').trim();
+  } catch (_) {}
+}
+
+function initGoogleIdentity(triggerPrompt = true) {
+  const btnWrap = document.getElementById('googleBtnWrap');
+  const fallbackBtn = document.getElementById('googleFallbackBtn');
+  const hint = document.getElementById('googleStatusHint');
+  if (!GOOGLE_CLIENT_ID) {
+    if (btnWrap) btnWrap.style.display = 'none';
+    if (fallbackBtn) fallbackBtn.style.display = 'inline-flex';
+    return;
+  }
+  if (!window.google || !window.google.accounts || !window.google.accounts.id) {
+    // Wait briefly for deferred GSI script
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries += 1;
+      if (window.google && window.google.accounts && window.google.accounts.id) {
+        clearInterval(timer);
+        initGoogleIdentity(triggerPrompt);
+      } else if (tries >= 25) {
+        clearInterval(timer);
+        if (btnWrap) btnWrap.style.display = 'none';
+        if (fallbackBtn) fallbackBtn.style.display = 'inline-flex';
+        if (hint) {
+          hint.textContent = 'Could not load Google Sign-In. You can use email & password below.';
+          hint.style.display = 'block';
+        }
+      }
+    }, 200);
+    return;
+  }
+  if (!GOOGLE_GSI_INIT_DONE) {
+    window.google.accounts.id.initialize({
+      client_id: GOOGLE_CLIENT_ID,
+      callback: handleGoogleCredentialResponse,
+      auto_select: false,
+      cancel_on_tap_outside: true,
+      context: 'signin',
+      ux_mode: 'popup',
+    });
+    GOOGLE_GSI_INIT_DONE = true;
+  }
+  if (btnWrap) {
+    btnWrap.innerHTML = '';
+    btnWrap.style.display = 'flex';
+    window.google.accounts.id.renderButton(btnWrap, {
+      theme: document.documentElement.getAttribute('data-theme') === 'dark' ? 'filled_black' : 'outline',
+      size: 'large',
+      shape: 'pill',
+      text: 'continue_with',
+      logo_alignment: 'left',
+      width: Math.min(320, Math.max(240, (window.innerWidth || 360) - 72)),
+    });
+  }
+  if (fallbackBtn) fallbackBtn.style.display = 'none';
+  if (hint) hint.style.display = 'none';
+  if (triggerPrompt && !STATE.token) {
+    try { window.google.accounts.id.prompt(); } catch (_) {}
+  }
+}
+
+async function handleGoogleCredentialResponse(response) {
+  const errBox = document.getElementById('authError');
+  const hint = document.getElementById('googleStatusHint');
+  if (!response || !response.credential) {
+    toast('Google sign-in was cancelled.', 'error');
+    return;
+  }
+  if (hint) {
+    hint.textContent = 'Signing in with Google...';
+    hint.style.display = 'block';
+  }
+  if (errBox) errBox.style.display = 'none';
+  try {
+    const r = await fetch('/api/auth/google', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential: response.credential }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.token) throw new Error(d.detail || 'Google sign-in failed');
+    clearInMemorySessionUI();
+    STATE.token = d.token;
+    STATE.user = d.user;
+    localStorage.setItem(SESSION_KEYS.token, d.token);
+    localStorage.setItem(SESSION_KEYS.email, d.user.email);
+    await bootUserSession();
+    toast(`Welcome, ${d.user.name || d.user.email}`, 'success');
+  } catch (e) {
+    if (hint) {
+      hint.textContent = e.message || 'Google sign-in failed.';
+      hint.style.display = 'block';
+    }
+    toast(e.message || 'Google sign-in failed', 'error');
+  }
+}
+
 function setAuthMode(mode) {
   STATE.authMode = mode;
   document.getElementById('authTabLogin').classList.toggle('active', mode === 'login');
@@ -364,7 +500,7 @@ function clearInMemorySessionUI() {
   const clearIds = [
     'chatMessages', 'chatHistoryList', 'composerAttachments', 'libraryList',
     'scriptPackBody', 'scriptSeoTitle', 'scriptSeoDesc', 'scriptSeoTags',
-    'scriptHookBox', 'scriptHashtagsWrap',
+    'scriptHookBox', 'scriptHashtagsWrap', 'adminLogsList', 'adminLogsSummary',
   ];
   clearIds.forEach((id) => {
     const el = document.getElementById(id);
@@ -372,6 +508,8 @@ function clearInMemorySessionUI() {
     if ('value' in el) el.value = '';
     else el.innerHTML = '';
   });
+  const adminSec = document.getElementById('adminLogsSection');
+  if (adminSec) adminSec.style.display = 'none';
   ['chatInput', 'voiceScriptInput', 'scriptTopicInput', 'chatSearchInput', 'libSearchInput', 'voiceSearchInput', 'keyGem1', 'keyGem2', 'keyCfAcc', 'keyCfTok', 'keyOr1', 'keyOr2'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) el.value = '';
@@ -390,6 +528,9 @@ function clearInMemorySessionUI() {
 }
 
 function logout(silent = false) {
+  if (window.google && window.google.accounts && window.google.accounts.id) {
+    try { window.google.accounts.id.disableAutoSelect(); } catch (_) {}
+  }
   clearInMemorySessionUI();
   STATE.token = '';
   STATE.user = null;
@@ -399,6 +540,8 @@ function logout(silent = false) {
   closeDrawers();
   document.getElementById('appShell').style.display = 'none';
   document.getElementById('authScreen').style.display = 'flex';
+  toggleManualAuthForm(false);
+  initGoogleIdentity(!silent);
   if (!silent) toast('Logged out cleanly');
 }
 
@@ -406,14 +549,26 @@ function logout(silent = false) {
  * SESSION BOOTSTRAP
  * ============================================================ */
 async function initApp() {
-  await pingHealthWithWakeup();
+  await Promise.all([pingHealthWithWakeup(), fetchPublicConfig()]);
   const tok = localStorage.getItem(SESSION_KEYS.token);
   if (!tok) {
     document.getElementById('authScreen').style.display = 'flex';
+    initGoogleIdentity(true);
     return;
   }
   STATE.token = tok;
   await bootUserSession();
+}
+
+function renderUserAvatar(user) {
+  const av = document.getElementById('userAvatar');
+  if (!av) return;
+  const fallbackLetter = esc((user.name || user.email || 'U')[0].toUpperCase());
+  if (user.avatar_url && /^https?:\/\//i.test(user.avatar_url)) {
+    av.innerHTML = `<img src="${esc(user.avatar_url)}" alt="${fallbackLetter}" referrerpolicy="no-referrer" onerror="this.parentElement.textContent='${fallbackLetter}'" />`;
+  } else {
+    av.textContent = (user.name || user.email || 'U')[0].toUpperCase();
+  }
 }
 
 async function bootUserSession() {
@@ -445,11 +600,15 @@ async function bootUserSession() {
     loadUserSettings();
     loadDrafts();
 
-    // Update header/account UI
+    // Update header/account UI (with Google profile picture if available)
     document.getElementById('userDisplayName').textContent = data.user.name || data.user.email;
     document.getElementById('userDisplayEmail').textContent = data.user.email;
-    document.getElementById('userAvatar').textContent = (data.user.name || data.user.email || 'U')[0].toUpperCase();
+    renderUserAvatar(data.user);
     document.getElementById('settingsAccountInfo').textContent = `Signed in as ${data.user.email}`;
+
+    // Strictly show Admin Logs section ONLY for kaushikrajraj73@gmail.com
+    const adminSec = document.getElementById('adminLogsSection');
+    if (adminSec) adminSec.style.display = isOwnerUser() ? 'block' : 'none';
 
     const pill = document.getElementById('statusPill');
     if (data.status && data.status.connected) {
@@ -1588,24 +1747,41 @@ function renderAttachments() {
   wrap.innerHTML = chips.join('');
 }
 
-/* ---- MICROPHONE (WEB SPEECH API) ---- */
+/* ---- GEMINI-STYLE MODERN MIC / VOICE INPUT (WEB SPEECH API) ---- */
 function toggleMicLang() {
   STATE.settings.micLang = STATE.settings.micLang === 'hi-IN' ? 'en-IN' : 'hi-IN';
-  document.getElementById('micLangBtn').textContent = STATE.settings.micLang;
+  const el = document.getElementById('micLangBtn');
+  if (el) el.textContent = STATE.settings.micLang;
   saveUserSettings();
+  if (STATE.isListening) {
+    stopMic();
+    toggleMic();
+    return;
+  }
   toast(`Mic language: ${STATE.settings.micLang}`);
 }
 
 function stopMic() {
   if (STATE.recognition) {
-    try { STATE.recognition.stop(); } catch (_) {}
+    try { STATE.recognition.onend = null; STATE.recognition.stop(); } catch (_) {}
     STATE.recognition = null;
   }
   STATE.isListening = false;
   const btn = document.getElementById('micBtn');
-  const lbl = document.getElementById('micLabel');
-  if (btn) btn.classList.remove('listening');
-  if (lbl) lbl.textContent = 'Mic';
+  const bar = document.getElementById('micWaveBar');
+  const box = document.getElementById('composerBox');
+  const status = document.getElementById('micLiveStatus');
+  if (btn) { btn.classList.remove('listening'); btn.title = 'Voice input'; }
+  if (bar) bar.style.display = 'none';
+  if (box) box.classList.remove('mic-active');
+  if (status) status.textContent = 'Listening... speak naturally';
+  saveDrafts();
+}
+
+function stopAndSendMic() {
+  stopMic();
+  const inp = document.getElementById('chatInput');
+  if (inp && inp.value.trim()) sendChatMessage();
 }
 
 function toggleMic() {
@@ -1619,34 +1795,58 @@ function toggleMic() {
     const rec = new SR();
     rec.lang = STATE.settings.micLang || 'hi-IN';
     rec.interimResults = true;
-    rec.continuous = false;
+    rec.continuous = true;
     STATE.recognition = rec;
     STATE.isListening = true;
-    const btn = document.getElementById('micBtn');
-    const lbl = document.getElementById('micLabel');
-    btn.classList.add('listening');
-    lbl.textContent = 'Listening...';
 
+    const btn = document.getElementById('micBtn');
+    const bar = document.getElementById('micWaveBar');
+    const box = document.getElementById('composerBox');
+    const status = document.getElementById('micLiveStatus');
     const inp = document.getElementById('chatInput');
-    const baseText = inp.value.trim();
+
+    if (btn) { btn.classList.add('listening'); btn.title = 'Stop listening'; }
+    if (bar) bar.style.display = 'flex';
+    if (box) box.classList.add('mic-active');
+    if (status) status.textContent = `Listening (${rec.lang})...`;
+
+    const baseText = inp ? inp.value.trim() : '';
+    let finalChunk = '';
     rec.onresult = (ev) => {
-      let transcript = '';
-      for (let i = 0; i < ev.results.length; i++) {
-        transcript += ev.results[i][0].transcript;
+      let interim = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const txt = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) finalChunk += txt + ' ';
+        else interim += txt;
       }
-      inp.value = (baseText ? baseText + ' ' : '') + transcript;
-      autoGrowInput(inp);
+      const combined = [baseText, finalChunk.trim(), interim.trim()].filter(Boolean).join(' ');
+      if (inp) {
+        inp.value = combined;
+        autoGrowInput(inp);
+        inp.scrollTop = inp.scrollHeight;
+      }
+      if (status) {
+        const preview = (interim || finalChunk || '').trim();
+        status.textContent = preview ? `“${preview.slice(-46)}”` : `Listening (${rec.lang})...`;
+      }
     };
     rec.onerror = (ev) => {
       if (ev.error === 'not-allowed' || ev.error === 'permission-denied') {
         toast('Microphone permission denied. Enable mic access in browser settings.', 'error');
-      } else if (ev.error !== 'aborted') {
+        stopMic();
+      } else if (ev.error === 'language-not-supported' && rec.lang !== 'en-IN') {
+        rec.lang = 'en-IN';
+        toast('Switched mic fallback to English (en-IN)');
+      } else if (ev.error !== 'aborted' && ev.error !== 'no-speech') {
         toast(`Mic error: ${ev.error}`, 'error');
+        stopMic();
       }
-      stopMic();
     };
-    rec.onend = () => stopMic();
+    rec.onend = () => {
+      if (STATE.isListening) stopMic();
+    };
     rec.start();
+    if (inp) inp.focus();
   } catch (e) {
     stopMic();
     toast('Could not start microphone.', 'error');
@@ -2566,9 +2766,113 @@ async function openSettings() {
   document.getElementById('settingsModal').classList.add('open');
   refreshSettingsStatus();
   refreshStorageStats();
+  const adminSec = document.getElementById('adminLogsSection');
+  if (adminSec) {
+    if (isOwnerUser()) {
+      adminSec.style.display = 'block';
+      loadAdminLogs();
+    } else {
+      adminSec.style.display = 'none';
+    }
+  }
 }
 function closeSettings() {
   document.getElementById('settingsModal').classList.remove('open');
+}
+
+async function loadAdminLogs() {
+  if (!isOwnerUser()) return;
+  const listEl = document.getElementById('adminLogsList');
+  const sumEl = document.getElementById('adminLogsSummary');
+  const srcEl = document.getElementById('adminLogsSource');
+  const userSel = document.getElementById('adminUserFilter');
+  const actSel = document.getElementById('adminActionFilter');
+  if (!listEl) return;
+
+  const selUser = userSel ? userSel.value : '';
+  const selAction = actSel ? actSel.value : '';
+  const q = new URLSearchParams();
+  if (selUser) q.set('user', selUser);
+  if (selAction) q.set('action', selAction);
+  q.set('limit', '200');
+
+  if (srcEl) srcEl.textContent = 'Loading...';
+  try {
+    const r = await apiFetch(`/api/admin/logs?${q.toString()}`);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Could not load admin logs');
+
+    if (srcEl) srcEl.textContent = d.source === 'supabase' ? 'Supabase' : 'SQLite fallback';
+    const s = d.summary || {};
+    if (sumEl) {
+      sumEl.innerHTML = `
+        <div class="admin-kpi"><strong>${s.total || 0}</strong><span>Total</span></div>
+        <div class="admin-kpi"><strong>${s.chat_count || 0}</strong><span>Chats</span></div>
+        <div class="admin-kpi"><strong>${s.tts_count || 0}</strong><span>TTS</span></div>
+        <div class="admin-kpi"><strong>${s.unique_users || 0}</strong><span>Users</span></div>
+      `;
+    }
+    if (userSel && Array.isArray(d.users)) {
+      userSel.innerHTML = `<option value="">All users (${d.users.length})</option>` +
+        d.users.map((u) => `<option value="${esc(u)}" ${u === selUser ? 'selected' : ''}>${esc(u)}</option>`).join('');
+    }
+    if (actSel && Array.isArray(d.actions)) {
+      actSel.innerHTML = `<option value="">All actions</option>` +
+        d.actions.map((a) => `<option value="${esc(a)}" ${a === selAction ? 'selected' : ''}>${esc(a)}</option>`).join('');
+    }
+    const rows = d.logs || [];
+    if (!rows.length) {
+      listEl.innerHTML = `<div style="text-align:center;color:var(--text-muted);font-size:12px;padding:16px;">No activity logs yet.</div>`;
+      return;
+    }
+    listEl.innerHTML = rows.map((row) => `
+      <div class="admin-log-item">
+        <div class="admin-log-meta">
+          <span class="admin-log-user">${esc(row.user_email || 'anonymous')}</span>
+          <span class="admin-log-badge">${esc(row.action_type || 'log')}</span>
+          ${row.model_used ? `<span class="admin-log-badge">${esc(row.model_used)}</span>` : ''}
+          ${row.has_attachment ? '<span title="Has attachment">📎</span>' : ''}
+          <span style="margin-left:auto;">${esc(row.timestamp || '')}</span>
+        </div>
+        <div class="admin-log-prompt"><strong>Prompt:</strong> ${esc(row.prompt_text || '')}</div>
+        <details class="admin-log-reply">
+          <summary>View full reply (${(row.response_text || '').length} chars)</summary>
+          <pre>${esc(row.response_text || '')}</pre>
+        </details>
+      </div>
+    `).join('');
+  } catch (e) {
+    if (srcEl) srcEl.textContent = 'Error';
+    listEl.innerHTML = `<div style="color:var(--red);font-size:12px;padding:10px;">${esc(e.message)}</div>`;
+  }
+}
+
+async function exportAdminLogs(format = 'csv') {
+  if (!isOwnerUser()) return;
+  const userSel = document.getElementById('adminUserFilter');
+  const actSel = document.getElementById('adminActionFilter');
+  const q = new URLSearchParams({ format });
+  if (userSel && userSel.value) q.set('user', userSel.value);
+  if (actSel && actSel.value) q.set('action', actSel.value);
+  try {
+    const r = await apiFetch(`/api/admin/export?${q.toString()}`);
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({}));
+      throw new Error(err.detail || 'Export failed');
+    }
+    const blob = await r.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `kaushik_ai_studio_logs.${format === 'json' ? 'json' : 'csv'}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    toast(`Exported logs (${format.toUpperCase()})`, 'success');
+  } catch (e) {
+    toast(e.message || 'Export failed', 'error');
+  }
 }
 
 async function refreshSettingsStatus() {
