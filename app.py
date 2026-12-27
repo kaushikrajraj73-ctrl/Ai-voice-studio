@@ -21,7 +21,6 @@ try:
 except Exception:
     IST_TZ = timezone(timedelta(hours=5, minutes=30))
 
-import psutil
 import requests
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -1924,7 +1923,14 @@ def serve_index():
     p = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(p):
         with open(p, "r", encoding="utf-8") as f:
-            return HTMLResponse(f.read(), headers={"Cache-Control": "no-cache"})
+            return HTMLResponse(
+                f.read(),
+                headers={
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
     return HTMLResponse(f"<h1>{APP_NAME} static files missing</h1>", status_code=500)
 
 
