@@ -87,8 +87,9 @@ CHAT_MODELS: List[Dict[str, str]] = [
     {"id": "openrouter/free", "label": "OpenRouter Auto (Free)", "provider": "openrouter"},
 ]
 
-GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash", "gemini-1.5-flash", "gemini-2.0-flash"]
-GEMINI_VISION_MODELS = ["gemini-2.5-flash", "gemini-1.5-flash"]
+GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
+GEMINI_VISION_MODELS = ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
+GEMINI_MODELS_CACHE_TTL_SEC = 3600  # cache discovered models in memory for 1 hour
 CLOUDFLARE_TEXT_FALLBACKS = [
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-3.1-8b-instruct",
@@ -1321,33 +1322,163 @@ def stream_openrouter_text(
             raise RuntimeError("Empty stream from OpenRouter")
 
 
+# ================= DYNAMIC GEMINI MODEL DISCOVERY (1-HOUR CACHE) =================
+_GEMINI_MODELS_LOCK = threading.Lock()
+_GEMINI_MODELS_CACHE: Dict[str, Any] = {"models": [], "fetched_at": 0.0}
+
+_GEMINI_EXCLUDED_SUBSTRINGS = (
+    "embedding",
+    "aqa",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "whisper",
+    "transcribe",
+    "bison",
+    "gecko",
+    "tuning",
+    "robotics",
+    "computer-use",
+    "learnlm",
+    "live",
+)
+
+_GEMINI_PREFERRED_ORDER = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-8b",
+]
+
+
+def _rank_gemini_model(model_id: str) -> Tuple[int, float, int, int, str]:
+    mid = model_id.lower()
+    is_unstable = 1 if any(tag in mid for tag in ("-exp", "experimental", "-preview")) else 0
+    if mid in _GEMINI_PREFERRED_ORDER:
+        return (0, float(_GEMINI_PREFERRED_ORDER.index(mid)), is_unstable, 0, mid)
+
+    m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
+    ver = float(m_ver.group(1)) if m_ver else 0.0
+    if "flash-lite" in mid:
+        return (1, -ver, is_unstable, 1, mid)
+    if "flash" in mid:
+        return (1, -ver, is_unstable, 0, mid)
+    if "pro" in mid:
+        return (2, -ver, is_unstable, 0, mid)
+    return (3, -ver, is_unstable, 0, mid)
+
+
+def invalidate_gemini_models_cache():
+    with _GEMINI_MODELS_LOCK:
+        _GEMINI_MODELS_CACHE["models"] = []
+        _GEMINI_MODELS_CACHE["fetched_at"] = 0.0
+
+
+def discover_gemini_models(candidate_keys: Optional[List[str]] = None, force_refresh: bool = False) -> List[str]:
+    """
+    Call GET https://generativelanguage.googleapis.com/v1beta/models?key=<GEMINI_API_KEY>,
+    filter to models whose supportedGenerationMethods includes 'generateContent',
+    rank preferring latest vision-capable Flash/Pro models, and cache for 1 hour in memory.
+    """
+    now = time.time()
+    if not force_refresh:
+        with _GEMINI_MODELS_LOCK:
+            cached = list(_GEMINI_MODELS_CACHE.get("models") or [])
+            fetched_at = float(_GEMINI_MODELS_CACHE.get("fetched_at") or 0.0)
+            if cached and (now - fetched_at) < GEMINI_MODELS_CACHE_TTL_SEC:
+                return cached
+
+    keys_to_try = [k.strip() for k in (candidate_keys or []) if k and k.strip()]
+    if not keys_to_try:
+        keys_to_try = [e.key for e in KEY_POOL.get_candidates("gemini", skip_cooling=False)]
+
+    if not keys_to_try:
+        return list(GEMINI_VISION_MODELS)
+
+    for api_key in keys_to_try:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key, safe='')}"
+            r = requests.get(url, timeout=10)
+            if r.status_code != 200:
+                log.warning("[Gemini:Discovery] HTTP %s while listing models", r.status_code)
+                continue
+            data = _safe_json(r)
+            raw_models = data.get("models") or []
+            valid: List[str] = []
+            seen = set()
+            for item in raw_models:
+                if not isinstance(item, dict):
+                    continue
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                full_name = str(item.get("name") or "").strip()
+                bare = full_name.split("/", 1)[1] if full_name.startswith("models/") else full_name
+                bare_low = bare.lower()
+                if not bare_low.startswith("gemini-"):
+                    continue
+                if any(bad in bare_low for bad in _GEMINI_EXCLUDED_SUBSTRINGS):
+                    continue
+                if bare not in seen:
+                    seen.add(bare)
+                    valid.append(bare)
+
+            if valid:
+                valid.sort(key=_rank_gemini_model)
+                with _GEMINI_MODELS_LOCK:
+                    _GEMINI_MODELS_CACHE["models"] = valid
+                    _GEMINI_MODELS_CACHE["fetched_at"] = time.time()
+                log.info("[Gemini:Discovery] Cached %d generateContent models for 1h: %s", len(valid), valid[:10])
+                return list(valid)
+        except Exception as e:
+            log.warning("[Gemini:Discovery] failed: %s", str(e)[:140])
+
+    log.warning("[Gemini:Discovery] Could not fetch live models — using fallback list: %s", GEMINI_VISION_MODELS)
+    return list(GEMINI_VISION_MODELS)
+
+
 # ================= SMART ROUTER (GEMINI-ONLY FOR IMAGES; GEMINI -> CF -> OR FOR TEXT) =================
-def _compute_route_plan(selected_model: str, has_image: bool) -> Tuple[List[str], Dict[str, List[str]]]:
+def _compute_route_plan(
+    selected_model: str,
+    has_image: bool,
+    gemini_keys: Optional[List[str]] = None,
+) -> Tuple[List[str], Dict[str, List[str]]]:
     sel = (selected_model or "auto").strip()
     if has_image:
-        # STRICT RULE: Image requests route ONLY to Gemini Vision (gemini-2.5-flash / gemini-1.5-flash).
+        # STRICT RULE: Image requests route ONLY to Gemini Vision using dynamically discovered models.
         # NEVER fall back to Cloudflare or OpenRouter text-only models!
-        gem_models = [sel] + [m for m in GEMINI_VISION_MODELS if m != sel] if sel in GEMINI_VISION_MODELS else list(GEMINI_VISION_MODELS)
+        discovered = discover_gemini_models(gemini_keys)
+        if sel != "auto" and sel in discovered:
+            gem_models = [sel] + [m for m in discovered if m != sel]
+        else:
+            gem_models = list(discovered)
         return ["gemini"], {"gemini": gem_models}
 
     if sel != "auto" and sel.startswith("gemini-"):
+        discovered = discover_gemini_models(gemini_keys)
+        gem_models = [sel] + [m for m in discovered if m != sel][:3]
         order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = [sel] + [m for m in GEMINI_TEXT_FALLBACKS if m != sel][:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_TEXT_FALLBACKS[:2]
     elif sel != "auto" and sel.startswith("@cf/"):
+        discovered = discover_gemini_models(gemini_keys)
         order = ["cloudflare", "gemini", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:2]
+        gem_models = discovered[:3]
         cf_models = [sel] + [m for m in CLOUDFLARE_TEXT_FALLBACKS if m != sel][:1]
         or_models = OPENROUTER_TEXT_FALLBACKS[:2]
     elif sel != "auto" and "/" in sel:
+        discovered = discover_gemini_models(gemini_keys)
         order = ["openrouter", "gemini", "cloudflare"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:2]
+        gem_models = discovered[:3]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = [sel] + [m for m in OPENROUTER_TEXT_FALLBACKS if m != sel][:1]
     else:
+        discovered = discover_gemini_models(gemini_keys)
         order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = GEMINI_TEXT_FALLBACKS[:2]
+        gem_models = discovered[:3]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_TEXT_FALLBACKS[:2]
     return order, {"gemini": gem_models, "cloudflare": cf_models, "openrouter": or_models}
@@ -1365,11 +1496,12 @@ def route_ai_text(
 ) -> Dict[str, Any]:
     ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
     has_image = bool(image_b64)
-    order, models_map = _compute_route_plan(selected_model, has_image)
+    gem_cands_all = KEY_POOL.get_candidates("gemini", user_keys=ukeys.get("gemini"), skip_cooling=False)
+    order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
     attempts: List[str] = []
 
     if has_image:
-        log.info("[AI:Vision] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"])
+        log.info("[AI:Vision] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"][:6])
 
     def _try_provider(prov: str, skip_cooling: bool) -> Optional[Dict[str, Any]]:
         cands = KEY_POOL.get_candidates(
@@ -1404,7 +1536,10 @@ def route_ai_text(
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     KEY_POOL.mark_entry_success(prov, entry)
-                    log.info("[AI:OK] %s/%s via %s%s in %.2fs", prov, actual_model, entry.label, " [VISION]" if has_image else "", time.time() - t0)
+                    if has_image:
+                        log.info("[AI:Vision:SUCCESS] model=%s via %s in %.2fs", actual_model, entry.label, time.time() - t0)
+                    else:
+                        log.info("[AI:OK] %s/%s via %s in %.2fs", prov, actual_model, entry.label, time.time() - t0)
                     return {"text": text, "provider": prov, "model": actual_model, "key_label": entry.label}
                 except Exception as e:
                     sc = getattr(e, "status_code", None)
@@ -1412,8 +1547,10 @@ def route_ai_text(
                     msg = str(e)
                     attempts.append(f"{entry.label} [{mod}]: {msg[:120]}")
                     log.warning("[AI:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
-                    if has_image and sc in (400, 404) and mod != models[-1]:
+                    if prov == "gemini" and sc in (400, 404) and mod != models[-1]:
                         continue
+                    if prov == "gemini" and sc == 404 and mod == models[-1]:
+                        invalidate_gemini_models_cache()
                     KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
                     break
         return None
@@ -1451,11 +1588,12 @@ def iter_ai_stream(
     """
     ukeys = user_keys or {"gemini": [], "cloudflare": None, "openrouter": []}
     has_image = bool(image_b64)
-    order, models_map = _compute_route_plan(selected_model, has_image)
+    gem_cands_all = KEY_POOL.get_candidates("gemini", user_keys=ukeys.get("gemini"), skip_cooling=False)
+    order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
     attempts: List[str] = []
 
     if has_image:
-        log.info("[AI:Vision:Stream] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"])
+        log.info("[AI:Vision:Stream] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"][:6])
 
     for skip_cooling in (True, False):
         for prov in order:
@@ -1501,7 +1639,10 @@ def iter_ai_stream(
                         if not full_text:
                             raise RuntimeError("Empty response from stream")
                         KEY_POOL.mark_entry_success(prov, entry)
-                        log.info("[AI:Stream:OK] %s/%s via %s%s in %.2fs", prov, mod, entry.label, " [VISION]" if has_image else "", time.time() - t0)
+                        if has_image:
+                            log.info("[AI:Vision:SUCCESS] model=%s via %s in %.2fs", mod, entry.label, time.time() - t0)
+                        else:
+                            log.info("[AI:Stream:OK] %s/%s via %s in %.2fs", prov, mod, entry.label, time.time() - t0)
                         yield {"type": "done", "reply": full_text, "provider": prov, "model": mod, "key_label": entry.label}
                         return
                     except Exception as e:
@@ -1511,12 +1652,13 @@ def iter_ai_stream(
                         attempts.append(f"{entry.label} [{mod}]: {msg[:120]}")
                         log.warning("[AI:Stream:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
                         if emitted_parts:
-                            # Mid-stream failure: return what we have cleanly instead of duplicating text
                             partial = "".join(emitted_parts).strip()
                             yield {"type": "done", "reply": partial, "provider": prov, "model": mod, "partial": True}
                             return
-                        if has_image and sc in (400, 404) and mod != models[-1]:
+                        if prov == "gemini" and sc in (400, 404) and mod != models[-1]:
                             continue
+                        if prov == "gemini" and sc == 404 and mod == models[-1]:
+                            invalidate_gemini_models_cache()
                         KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
                         break
 
@@ -1796,12 +1938,12 @@ def api_settings_status(
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    vm = psutil.virtual_memory()
+    with _GEMINI_MODELS_LOCK:
+        cached_gem = list(_GEMINI_MODELS_CACHE.get("models") or [])
     return {
         "keys": KEY_POOL.snapshot(),
         "ist": _now_ist_str(),
-        "ram_used_mb": round(vm.used / (1024 * 1024)),
-        "ram_total_mb": round(vm.total / (1024 * 1024)),
+        "gemini_discovered_models": cached_gem[:6],
     }
 
 

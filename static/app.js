@@ -587,6 +587,7 @@ async function clearAndResetMemory() {
     renderAttachments();
     renderChatHistoryList();
     renderChatMessages();
+    updateChatMemoryCount();
     if (isOwnerUser()) loadAdminLogs();
     closeSettings();
     toast('Memory & chat history cleared cleanly', 'success');
@@ -611,9 +612,18 @@ function closeSidebar() {
   document.getElementById('drawerBackdrop').classList.remove('open');
 }
 
+function updateChatMemoryCount() {
+  const el = document.getElementById('chatMemoryCount');
+  if (!el) return;
+  const chatCount = (STATE.chats || []).length;
+  const msgCount = (STATE.chats || []).reduce((acc, c) => acc + ((c.messages && c.messages.length) || 0), 0);
+  el.textContent = `Saved in this account: ${chatCount} chat${chatCount === 1 ? '' : 's'} • ${msgCount} message${msgCount === 1 ? '' : 's'}`;
+}
+
 function openSettings() {
   document.getElementById('settingsModal').classList.add('open');
   refreshSettingsStatus();
+  updateChatMemoryCount();
   const adminSec = document.getElementById('adminLogsSection');
   if (adminSec) {
     if (isOwnerUser()) {
@@ -638,11 +648,15 @@ async function refreshSettingsStatus() {
     const k = d.keys || {};
     const suf = k.loaded_suffixes || {};
     const warns = k.warnings || [];
+    const gemDisc = Array.isArray(d.gemini_discovered_models) && d.gemini_discovered_models.length
+      ? `<div>Vision models: <span class="muted">${esc(d.gemini_discovered_models.join(', '))}</span></div>`
+      : '';
     el.innerHTML = `
       <div>Gemini: <strong>${k.gemini_healthy || 0}/${k.gemini_total || 0}</strong> <span class="muted">${esc((suf.gemini || []).join(', ') || 'none')}</span></div>
       <div>Cloudflare: <strong>${k.cloudflare_healthy || 0}/${k.cloudflare_total || 0}</strong> <span class="muted">${esc((suf.cloudflare || []).join(', ') || 'none')}</span></div>
       <div>OpenRouter: <strong>${k.openrouter_healthy || 0}/${k.openrouter_total || 0}</strong> <span class="muted">${esc((suf.openrouter || []).join(', ') || 'none')}</span></div>
-      <div style="margin-top:4px;">IST: <strong>${esc(d.ist || '')}</strong> • RAM: <strong>${d.ram_used_mb} / ${d.ram_total_mb} MB</strong></div>
+      ${gemDisc}
+      <div style="margin-top:4px;">IST: <strong>${esc(d.ist || '')}</strong></div>
       ${warns.length ? `<div class="status-warn">⚠️ ${warns.map(esc).join('<br/>⚠️ ')}</div>` : ''}
     `;
   } catch (e) {
