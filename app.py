@@ -1879,13 +1879,16 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.middleware("http")
 async def no_cache_api_middleware(request: Request, call_next):
     response = await call_next(request)
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
         ct = (response.headers.get("Content-Type") or "").lower()
         if ct.startswith("application/json") and "charset=" not in ct:
             response.headers["Content-Type"] = "application/json; charset=utf-8"
+    elif path.startswith("/static/") and (path.endswith(".js") or path.endswith(".css")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate, max-age=0"
     return response
 
 

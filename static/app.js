@@ -960,7 +960,7 @@ function renderChatMessages() {
       <div class="msg-row assistant">
         <div class="msg-bubble">${renderMarkdown(m.content)}</div>
         <div class="msg-actions">
-          <button class="msg-act-btn ${isSpeaking ? 'active' : ''}" type="button" onclick="toggleSpeakReply(${idx})" title="${isSpeaking ? 'Stop reading' : 'Read aloud (Google Hindi / browser voice)'}">${isSpeaking ? '■ Stop' : '🔊 Listen'}</button>
+          <button class="msg-act-btn msg-listen-btn ${isSpeaking ? 'active' : ''}" type="button" onclick="toggleSpeakReply(${idx})" title="${isSpeaking ? 'Stop reading' : 'Listen (Free Hindi voice)'}">${isSpeaking ? '■ Stop' : '🔊 Listen'}</button>
           <button class="msg-act-btn" type="button" onclick="copyChatMsg(${idx})">Copy</button>
           <button class="msg-act-btn" type="button" onclick="regenerateReply(${idx})">Regenerate</button>
           ${badge}
@@ -1395,10 +1395,10 @@ function toggleMicLang() {
 }
 
 function setMicButtonUI(active) {
-  const btn = document.getElementById('micBtn');
+  const btn = document.getElementById('mic-btn');
   if (!btn) return;
   btn.classList.toggle('listening', Boolean(active));
-  btn.title = active ? 'Stop listening' : 'Voice input (Speech-to-Text)';
+  btn.title = active ? 'Stop listening' : 'Speak';
   btn.setAttribute('aria-pressed', active ? 'true' : 'false');
 }
 

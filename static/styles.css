@@ -475,9 +475,20 @@ button, input, textarea, select { font-family: inherit; }
   padding: 4px 9px;
   border-radius: var(--radius-pill);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 .msg-act-btn:hover { background: var(--surface-2); color: var(--text); }
 .msg-act-btn.active { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.msg-listen-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+.msg-listen-btn:hover { border-color: var(--accent); color: var(--accent-text); background: var(--accent-soft); }
+.msg-listen-btn.active { border-color: var(--red); color: var(--red); background: var(--red-soft); }
 .msg-model-badge {
   font-size: 10.5px;
   color: var(--text-muted);
@@ -838,6 +849,13 @@ button, input, textarea, select { font-family: inherit; }
 .drawer-backdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); z-index: 80; }
 .drawer-backdrop.open { display: block; }
 
+#mic-btn, .mic-circle-btn {
+  display: inline-flex !important;
+  visibility: visible !important;
+}
+.composer-tools { flex: 1 1 auto; min-width: 0; }
+.composer-model-select { min-width: 0; }
+
 @media (max-width: 767px) {
   .mobile-only { display: inline-flex; }
   .hide-xs { display: none !important; }
@@ -855,7 +873,12 @@ button, input, textarea, select { font-family: inherit; }
   .starter-grid { grid-template-columns: 1fr; }
   .grid-2 { grid-template-columns: 1fr; }
   .admin-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .composer-model-select { max-width: 155px; font-size: 11.5px; }
-  .chat-composer-wrap { padding: 6px 10px 10px; }
+  .composer-bar { flex-wrap: nowrap; gap: 6px; }
+  .composer-tools { flex-wrap: nowrap; gap: 4px; }
+  .tool-pill { padding: 5px 8px; font-size: 12px; flex-shrink: 0; }
+  .composer-model-select { max-width: 112px; font-size: 11px; padding: 5px 6px; }
+  .composer-right-actions { gap: 4px; }
+  .lang-toggle { padding: 4px 6px; font-size: 10.5px; }
+  .chat-composer-wrap { padding: 6px 8px 10px; }
   .chat-messages { padding: 14px 10px 8px; }
 }
