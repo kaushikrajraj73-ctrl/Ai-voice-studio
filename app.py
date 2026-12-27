@@ -98,6 +98,11 @@ OPENROUTER_TEXT_FALLBACKS = [
     "google/gemma-3-27b-it:free",
     "deepseek/deepseek-chat-v3-0324:free",
 ]
+OPENROUTER_VISION_MODELS = [
+    "meta-llama/llama-3.2-11b-vision-instruct:free",
+    "openrouter/auto",
+]
+DEFAULT_TTS_VOICE = "hi-IN-MadhurNeural"
 
 # ================= PATHS =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1159,6 +1164,49 @@ def stream_gemini_text(
             raise RuntimeError("Empty stream from Gemini")
 
 
+_CF_AGREED_LOCK = threading.Lock()
+_CF_AGREED_MODELS: set = set()  # (account_id, model_id) pairs already accepted/attempted
+
+
+def _is_cf_model_agreement_error(status_code: Optional[int], err_msg: str) -> bool:
+    if status_code != 403:
+        return False
+    low = (err_msg or "").lower()
+    return ("model agreement" in low) or ("submit the prompt 'agree'" in low) or ("prompt 'agree'" in low) or ("license" in low and "agree" in low)
+
+
+def _accept_cf_model_agreement(account_id: str, api_token: str, model_id: str) -> bool:
+    """
+    Send a one-time POST {"prompt": "agree"} to Cloudflare's native /ai/run/{model_id}
+    endpoint to accept Meta Llama 3.2 Vision model license agreement for this account.
+    """
+    pair = (account_id.strip(), model_id.strip())
+    with _CF_AGREED_LOCK:
+        if pair in _CF_AGREED_MODELS:
+            return False
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model_id}"
+    headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
+    try:
+        r = requests.post(url, headers=headers, json={"prompt": "agree"}, timeout=AI_REQ_TIMEOUT_SEC)
+        r.encoding = "utf-8"
+        preview = _decode_resp_text(r)[:180]
+        log.info(
+            "[CF:AutoAgree] account=%s...%s model=%s HTTP %s: %s",
+            account_id[:4], account_id[-4:], model_id, r.status_code, preview,
+        )
+        if 200 <= r.status_code < 300:
+            with _CF_AGREED_LOCK:
+                _CF_AGREED_MODELS.add(pair)
+            return True
+        if r.status_code in (400, 404, 422):
+            with _CF_AGREED_LOCK:
+                _CF_AGREED_MODELS.add(pair)
+        return False
+    except Exception as e:
+        log.warning("[CF:AutoAgree] account=%s...%s model=%s failed: %s", account_id[:4], account_id[-4:], model_id, str(e)[:120])
+        return False
+
+
 def call_cloudflare_text(
     account_id: str,
     api_token: str,
@@ -1169,6 +1217,7 @@ def call_cloudflare_text(
     image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
+    _retried_agree: bool = False,
 ) -> Tuple[str, str]:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
@@ -1187,6 +1236,14 @@ def call_cloudflare_text(
     if r.status_code != 200:
         errs = data.get("errors") or []
         msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
+        if not _retried_agree and _is_cf_model_agreement_error(r.status_code, msg):
+            if _accept_cf_model_agreement(account_id, api_token, model_id):
+                return call_cloudflare_text(
+                    account_id, api_token, model_id, messages, system_prompt,
+                    image_b64=image_b64, image_mime=image_mime,
+                    temperature=temperature, max_tokens=max_tokens,
+                    _retried_agree=True,
+                )
         err = RuntimeError(f"HTTP {r.status_code}: {msg}")
         err.status_code = r.status_code  # type: ignore[attr-defined]
         err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
@@ -1212,6 +1269,7 @@ def stream_cloudflare_text(
     image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
+    _retried_agree: bool = False,
 ) -> Iterator[str]:
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
@@ -1225,51 +1283,64 @@ def stream_cloudflare_text(
         "max_tokens": max_tokens,
         "stream": True,
     }
+    retry_after_agree = False
     with requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC, stream=True) as r:
         r.encoding = "utf-8"
         if r.status_code != 200:
             data = _safe_json(r)
             errs = data.get("errors") or []
             msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or _decode_resp_text(r)[:200]
-            err = RuntimeError(f"HTTP {r.status_code}: {msg}")
-            err.status_code = r.status_code  # type: ignore[attr-defined]
-            err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
-            raise err
-        ctype = (r.headers.get("Content-Type") or "").lower()
-        if "text/event-stream" not in ctype:
-            # Provider returned non-streaming JSON despite stream=True
-            data = _safe_json(r)
-            choices = data.get("choices") or (data.get("result") or {}).get("choices") or []
-            txt = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ((data.get("result") or {}).get("response") or "").strip()
-            if not txt:
-                raise RuntimeError("Empty content returned from Cloudflare Workers AI")
-            yield txt
-            return
-        emitted = False
-        for raw_line in r.iter_lines(decode_unicode=False):
-            if not raw_line:
-                continue
-            line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
-            if not line.startswith("data:"):
-                continue
-            chunk_str = line[5:].strip()
-            if not chunk_str or chunk_str == "[DONE]":
-                continue
-            try:
-                obj = json.loads(chunk_str)
-            except Exception:
-                continue
-            choices = obj.get("choices") or []
-            if choices:
-                delta_txt = ((choices[0].get("delta") or {}).get("content") or "")
-                if delta_txt:
+            if not _retried_agree and _is_cf_model_agreement_error(r.status_code, msg):
+                if _accept_cf_model_agreement(account_id, api_token, model_id):
+                    retry_after_agree = True
+            if not retry_after_agree:
+                err = RuntimeError(f"HTTP {r.status_code}: {msg}")
+                err.status_code = r.status_code  # type: ignore[attr-defined]
+                err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
+                raise err
+        if not retry_after_agree:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                # Provider returned non-streaming JSON despite stream=True
+                data = _safe_json(r)
+                choices = data.get("choices") or (data.get("result") or {}).get("choices") or []
+                txt = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ((data.get("result") or {}).get("response") or "").strip()
+                if not txt:
+                    raise RuntimeError("Empty content returned from Cloudflare Workers AI")
+                yield txt
+                return
+            emitted = False
+            for raw_line in r.iter_lines(decode_unicode=False):
+                if not raw_line:
+                    continue
+                line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
+                if not line.startswith("data:"):
+                    continue
+                chunk_str = line[5:].strip()
+                if not chunk_str or chunk_str == "[DONE]":
+                    continue
+                try:
+                    obj = json.loads(chunk_str)
+                except Exception:
+                    continue
+                choices = obj.get("choices") or []
+                if choices:
+                    delta_txt = ((choices[0].get("delta") or {}).get("content") or "")
+                    if delta_txt:
+                        emitted = True
+                        yield delta_txt
+                elif obj.get("response"):
                     emitted = True
-                    yield delta_txt
-            elif obj.get("response"):
-                emitted = True
-                yield str(obj["response"])
-        if not emitted:
-            raise RuntimeError("Empty stream from Cloudflare Workers AI")
+                    yield str(obj["response"])
+            if not emitted:
+                raise RuntimeError("Empty stream from Cloudflare Workers AI")
+            return
+    yield from stream_cloudflare_text(
+        account_id, api_token, model_id, messages, system_prompt,
+        image_b64=image_b64, image_mime=image_mime,
+        temperature=temperature, max_tokens=max_tokens,
+        _retried_agree=True,
+    )
 
 
 def call_openrouter_text(
@@ -1277,6 +1348,8 @@ def call_openrouter_text(
     model_id: str,
     messages: List[Dict[str, str]],
     system_prompt: str,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
 ) -> Tuple[str, str]:
@@ -1289,7 +1362,10 @@ def call_openrouter_text(
     }
     payload = {
         "model": model_id,
-        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "messages": _build_openai_messages(
+            messages, system_prompt=system_prompt, with_sys=True,
+            image_b64=image_b64, image_mime=image_mime,
+        ),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
@@ -1299,7 +1375,10 @@ def call_openrouter_text(
     if r.status_code == 400 and system_prompt.strip():
         et = (data.get("error", {}).get("message") or _decode_resp_text(r) or "").lower()
         if "system" in et or "developer" in et:
-            payload["messages"] = _build_openai_messages(messages, system_prompt=system_prompt, with_sys=False)
+            payload["messages"] = _build_openai_messages(
+                messages, system_prompt=system_prompt, with_sys=False,
+                image_b64=image_b64, image_mime=image_mime,
+            )
             r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
             r.encoding = "utf-8"
             data = _safe_json(r)
@@ -1323,6 +1402,8 @@ def stream_openrouter_text(
     model_id: str,
     messages: List[Dict[str, str]],
     system_prompt: str,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
 ) -> Iterator[str]:
@@ -1335,7 +1416,10 @@ def stream_openrouter_text(
     }
     payload = {
         "model": model_id,
-        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "messages": _build_openai_messages(
+            messages, system_prompt=system_prompt, with_sys=True,
+            image_b64=image_b64, image_mime=image_mime,
+        ),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
@@ -1497,7 +1581,7 @@ def discover_gemini_models(candidate_keys: Optional[List[str]] = None, force_ref
     return []
 
 
-# ================= SINGLE-CALL SMART ROUTER (CF -> GEMINI -> OR FOR TEXT; GEMINI -> CF VISION FOR IMAGES) =================
+# ================= SINGLE-CALL SMART ROUTER (CF -> GEMINI -> OR FOR TEXT; GEMINI -> CF -> OR VISION FOR IMAGES) =================
 def _compute_route_plan(
     selected_model: str,
     has_image: bool,
@@ -1506,15 +1590,17 @@ def _compute_route_plan(
     sel = (selected_model or "auto").strip()
     if has_image:
         # Try dynamically discovered Gemini vision models across all Gemini keys first,
-        # then automatically fall back to Cloudflare Vision (@cf/meta/llama-3.2-11b-vision-instruct).
+        # then Cloudflare Vision (@cf/meta/llama-3.2-11b-vision-instruct) across all CF accounts,
+        # then OpenRouter Vision free models as the final backup.
         discovered = discover_gemini_models(gemini_keys)
         if sel not in ("auto", "gemini-auto") and sel in discovered:
             gem_models = [sel] + [m for m in discovered if m != sel]
         else:
             gem_models = list(discovered)
-        return ["gemini", "cloudflare"], {
+        return ["gemini", "cloudflare", "openrouter"], {
             "gemini": gem_models,
             "cloudflare": [CLOUDFLARE_VISION_MODEL],
+            "openrouter": list(OPENROUTER_VISION_MODELS),
         }
 
     if sel == "gemini-auto" or (sel != "auto" and sel.startswith("gemini-")):
@@ -1561,11 +1647,12 @@ def route_ai_text(
     order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
     primary_prov = order[0]
     attempts: List[str] = []
+    auth_failed_entries: set = set()  # never retry 401 entries in the second pass
 
     if has_image:
         log.info(
-            "[AI:Vision] routing Gemini -> CF Vision fallback mime=%s b64_bytes=%d gem_models=%s cf_model=%s",
-            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL,
+            "[AI:Vision] routing Gemini -> CF Vision -> OR Vision mime=%s b64_bytes=%d gem_models=%s cf_model=%s or_models=%s",
+            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL, models_map["openrouter"],
         )
 
     def _try_provider(prov: str, skip_cooling: bool) -> Optional[Dict[str, Any]]:
@@ -1584,6 +1671,9 @@ def route_ai_text(
             return None
         is_fallback = (prov != primary_prov)
         for entry in cands:
+            entry_uid = (prov, entry.extra, entry.key)
+            if entry_uid in auth_failed_entries:
+                continue
             for mod in models:
                 try:
                     t0 = time.time()
@@ -1603,6 +1693,7 @@ def route_ai_text(
                     else:
                         text, actual_model = call_openrouter_text(
                             entry.key, mod, messages, system_prompt,
+                            image_b64=image_b64, image_mime=image_mime,
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     KEY_POOL.mark_entry_success(prov, entry)
@@ -1622,11 +1713,20 @@ def route_ai_text(
                     ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
                     msg = str(e)
                     attempts.append(f"{entry.label} [{mod}]: {msg[:120]}")
+                    if prov == "cloudflare" and sc == 401:
+                        log.warning("[AI:CF:Skip401] %s skipped cleanly without stalling", entry.label)
+                        auth_failed_entries.add(entry_uid)
+                        KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
+                        break
                     log.warning("[AI:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
                     if prov == "gemini" and sc in (400, 404) and mod != models[-1]:
                         continue
                     if prov == "gemini" and sc == 404 and mod == models[-1]:
                         invalidate_gemini_models_cache()
+                    if prov == "openrouter" and has_image and sc in (400, 404, 429) and mod != models[-1]:
+                        continue
+                    if sc == 401:
+                        auth_failed_entries.add(entry_uid)
                     KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
                     break
         return None
@@ -1640,10 +1740,10 @@ def route_ai_text(
         if hit:
             return hit
 
-    summary = " | ".join(attempts[-6:])
+    summary = " | ".join(attempts[-8:])
     if has_image:
-        log.error("[AI:Vision] ALL Gemini & Cloudflare Vision attempts failed: %s", summary)
-        raise RuntimeError(f"Image analysis failed across Gemini and Cloudflare Vision. ({summary})")
+        log.error("[AI:Vision] ALL Gemini, Cloudflare & OpenRouter Vision attempts failed: %s", summary)
+        raise RuntimeError(f"Image analysis failed across Gemini, Cloudflare Vision, and OpenRouter Vision. ({summary})")
     log.error("[AI:ALL_FAILED] %s", summary)
     raise RuntimeError(f"All AI providers failed or are rate-limited. ({summary})")
 
@@ -1668,11 +1768,12 @@ def iter_ai_stream(
     order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
     primary_prov = order[0]
     attempts: List[str] = []
+    auth_failed_entries: set = set()  # never retry 401 entries in the second pass
 
     if has_image:
         log.info(
-            "[AI:Vision:Stream] routing Gemini -> CF Vision fallback mime=%s b64_bytes=%d gem_models=%s cf_model=%s",
-            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL,
+            "[AI:Vision:Stream] routing Gemini -> CF Vision -> OR Vision mime=%s b64_bytes=%d gem_models=%s cf_model=%s or_models=%s",
+            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL, models_map["openrouter"],
         )
 
     for skip_cooling in (True, False):
@@ -1692,6 +1793,9 @@ def iter_ai_stream(
                 continue
             is_fallback = (prov != primary_prov)
             for entry in cands:
+                entry_uid = (prov, entry.extra, entry.key)
+                if entry_uid in auth_failed_entries:
+                    continue
                 for mod in models:
                     emitted_parts: List[str] = []
                     t0 = time.time()
@@ -1711,6 +1815,7 @@ def iter_ai_stream(
                         else:
                             gen = stream_openrouter_text(
                                 entry.key, mod, messages, system_prompt,
+                                image_b64=image_b64, image_mime=image_mime,
                                 temperature=temperature, max_tokens=max_tokens,
                             )
 
@@ -1735,22 +1840,31 @@ def iter_ai_stream(
                         ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
                         msg = str(e)
                         attempts.append(f"{entry.label} [{mod}]: {msg[:120]}")
-                        log.warning("[AI:Stream:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
                         if emitted_parts:
                             partial = "".join(emitted_parts).strip()
                             yield {"type": "done", "reply": partial, "provider": prov, "model": mod, "fallback": is_fallback, "partial": True}
                             return
+                        if prov == "cloudflare" and sc == 401:
+                            log.warning("[AI:CF:Skip401] %s skipped cleanly without stalling", entry.label)
+                            auth_failed_entries.add(entry_uid)
+                            KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
+                            break
+                        log.warning("[AI:Stream:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
                         if prov == "gemini" and sc in (400, 404) and mod != models[-1]:
                             continue
                         if prov == "gemini" and sc == 404 and mod == models[-1]:
                             invalidate_gemini_models_cache()
+                        if prov == "openrouter" and has_image and sc in (400, 404, 429) and mod != models[-1]:
+                            continue
+                        if sc == 401:
+                            auth_failed_entries.add(entry_uid)
                         KEY_POOL.mark_entry_error(prov, entry, msg, status_code=sc, cooldown_sec=ra)
                         break
 
-    summary = " | ".join(attempts[-6:])
+    summary = " | ".join(attempts[-8:])
     if has_image:
-        log.error("[AI:Vision:Stream] ALL Gemini & Cloudflare Vision attempts failed: %s", summary)
-        yield {"type": "error", "detail": f"Image analysis failed across Gemini and Cloudflare Vision. ({summary})"}
+        log.error("[AI:Vision:Stream] ALL Gemini, Cloudflare & OpenRouter Vision attempts failed: %s", summary)
+        yield {"type": "error", "detail": f"Image analysis failed across Gemini, Cloudflare Vision, and OpenRouter Vision. ({summary})"}
     else:
         log.error("[AI:Stream:ALL_FAILED] %s", summary)
         yield {"type": "error", "detail": f"All AI providers failed or are rate-limited. ({summary})"}
@@ -2168,6 +2282,86 @@ import asyncio as _asyncio
 
 async def asyncio_to_thread(fn, *args, **kwargs):
     return await _asyncio.to_thread(fn, *args, **kwargs)
+
+
+# ================= ZERO-API-COST HINDI VOICE (edge-tts, NO ffmpeg, IN-MEMORY STREAM) =================
+class TtsReq(BaseModel):
+    text: str
+    voice: str = DEFAULT_TTS_VOICE
+
+
+def _clean_text_for_tts(raw: str) -> str:
+    txt = str(raw or "")
+    txt = re.sub(r"```[\s\S]*?```", " code block omitted. ", txt)
+    txt = re.sub(r"`([^`]+)`", r"\1", txt)
+    txt = re.sub(r"https?://\S+", "", txt)
+    txt = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", txt)
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+    txt = re.sub(r"^#{1,6}\s*", "", txt, flags=re.MULTILINE)
+    txt = re.sub(r"[*_~>|#]", " ", txt)
+    txt = re.sub(
+        r"[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0000FE00-\U0000FE0F\u200d]+",
+        "",
+        txt,
+    )
+    txt = re.sub(r"\s+", " ", txt).strip()
+    return txt[:3000]
+
+
+@app.post("/api/tts")
+async def api_tts(
+    req: TtsReq,
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_user(x_studio_token, authorization)
+    clean = _clean_text_for_tts(req.text)
+    if not clean:
+        raise HTTPException(status_code=400, detail="No readable text provided.")
+    try:
+        import edge_tts  # type: ignore
+    except ImportError:
+        raise HTTPException(status_code=503, detail="edge-tts is not installed on the server.")
+
+    voice = (req.voice or DEFAULT_TTS_VOICE).strip()
+    if not re.match(r"^[a-zA-Z]{2,3}-[a-zA-Z]{2,4}-[A-Za-z0-9]+Neural$", voice):
+        voice = DEFAULT_TTS_VOICE
+
+    # Pre-fetch the first audio chunk with a strict timeout so failures return 502 cleanly
+    # and the browser can immediately fall back to window.speechSynthesis.
+    comm = edge_tts.Communicate(clean, voice=voice)
+    stream_iter = comm.stream().__aiter__()
+    first_chunk: Optional[bytes] = None
+    try:
+        while True:
+            item = await _asyncio.wait_for(stream_iter.__anext__(), timeout=12.0)
+            if item.get("type") == "audio" and item.get("data"):
+                first_chunk = item["data"]
+                break
+    except StopAsyncIteration:
+        raise HTTPException(status_code=502, detail="TTS returned empty audio stream.")
+    except Exception as e:
+        log.warning("[TTS:edge-tts] failed voice=%s err=%s", voice, str(e)[:180])
+        raise HTTPException(status_code=502, detail=f"edge-tts failed: {str(e)[:140]}")
+
+    async def mp3_gen():
+        if first_chunk:
+            yield first_chunk
+        try:
+            async for item in stream_iter:
+                if item.get("type") == "audio" and item.get("data"):
+                    yield item["data"]
+        except Exception as e:
+            log.warning("[TTS:edge-tts:stream] aborted voice=%s err=%s", voice, str(e)[:160])
+
+    return StreamingResponse(
+        mp3_gen(),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "X-TTS-Voice": voice,
+        },
+    )
 
 
 # ================= OWNER-ONLY ADMIN ACTIVITY LOGS =================

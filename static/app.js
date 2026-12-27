@@ -37,6 +37,9 @@ const STATE = {
   micActive: false,
   micRecog: null,
   speakingIdx: null,
+  ttsAudio: null,
+  ttsAudioUrl: '',
+  ttsAbort: null,
 };
 
 function cloneDefaults() {
@@ -891,12 +894,16 @@ function formatShortModelName(modelId, provider = '', isFallback = false) {
   const prov = String(provider || '').trim().toLowerCase();
   if (!m) return '';
   let label = m;
-  if (m.includes('llama-3.3-70b')) label = 'Cloudflare Llama 3.3 (70B)';
+  if (prov === 'cloudflare' && m.includes('llama-3.2-11b-vision')) label = 'CF Llama 3.2 Vision';
+  else if (m.includes('llama-3.3-70b') && prov !== 'openrouter') label = 'Cloudflare Llama 3.3 (70B)';
+  else if (m.includes('llama-3.1-8b') && prov !== 'openrouter') label = 'Cloudflare Llama 3.1 (8B)';
+  else if (m.includes('llama-3.2-11b-vision') && prov === 'openrouter') label = 'OpenRouter Llama 3.2 Vision';
   else if (m.includes('llama-3.2-11b-vision')) label = 'CF Llama 3.2 Vision';
-  else if (m.includes('llama-3.1-8b')) label = 'Cloudflare Llama 3.1 (8B)';
   else if (m.startsWith('gemini-')) label = `Gemini (${m})`;
   else if (prov === 'openrouter' || m.startsWith('openrouter/')) {
-    label = m === 'openrouter/free' ? 'OpenRouter' : `OpenRouter (${m.split('/').pop().replace(':free', '')})`;
+    label = (m === 'openrouter/free' || m === 'openrouter/auto')
+      ? `OpenRouter (${m.split('/').pop()})`
+      : `OpenRouter (${m.split('/').pop().replace(':free', '')})`;
   } else if (m.includes('/')) {
     label = m.split('/').pop().replace(':free', ' (free)');
   }
@@ -1542,36 +1549,41 @@ function stripMarkdownForSpeech(raw) {
   return txt;
 }
 
+function _cleanupTtsAudio() {
+  if (STATE.ttsAbort) {
+    try { STATE.ttsAbort.abort(); } catch (_) {}
+    STATE.ttsAbort = null;
+  }
+  if (STATE.ttsAudio) {
+    try { STATE.ttsAudio.pause(); STATE.ttsAudio.src = ''; } catch (_) {}
+    STATE.ttsAudio = null;
+  }
+  if (STATE.ttsAudioUrl) {
+    try { URL.revokeObjectURL(STATE.ttsAudioUrl); } catch (_) {}
+    STATE.ttsAudioUrl = '';
+  }
+}
+
 function stopSpeakingReply() {
   const prev = STATE.speakingIdx;
   STATE.speakingIdx = null;
+  _cleanupTtsAudio();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try { window.speechSynthesis.cancel(); } catch (_) {}
   }
   if (prev !== null) renderChatMessages();
 }
 
-function toggleSpeakReply(idx) {
+function _speakWithBrowserFallback(cleanText, idx) {
   if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
-    toast('Text-to-Speech is not supported in this browser.', 'error');
+    if (STATE.speakingIdx === idx) {
+      STATE.speakingIdx = null;
+      renderChatMessages();
+    }
+    toast('Speech playback unavailable in this browser.', 'error');
     return;
   }
-  if (STATE.speakingIdx === idx) {
-    stopSpeakingReply();
-    return;
-  }
-  const chat = getActiveChat();
-  const msg = chat && chat.messages && chat.messages[idx];
-  if (!msg || !msg.content) return;
-
-  const cleanText = stripMarkdownForSpeech(msg.content);
-  if (!cleanText) {
-    toast('Nothing readable in this message.', 'info');
-    return;
-  }
-
   try { window.speechSynthesis.cancel(); } catch (_) {}
-  stopMic();
 
   const utterance = new SpeechSynthesisUtterance(cleanText);
   const voice = pickBestHindiVoice();
@@ -1603,9 +1615,81 @@ function toggleSpeakReply(idx) {
   try {
     window.speechSynthesis.speak(utterance);
   } catch (e) {
-    STATE.speakingIdx = null;
-    renderChatMessages();
+    if (STATE.speakingIdx === idx) {
+      STATE.speakingIdx = null;
+      renderChatMessages();
+    }
     toast(e.message || 'Speech playback failed.', 'error');
+  }
+}
+
+async function toggleSpeakReply(idx) {
+  if (STATE.speakingIdx === idx) {
+    stopSpeakingReply();
+    return;
+  }
+  const chat = getActiveChat();
+  const msg = chat && chat.messages && chat.messages[idx];
+  if (!msg || !msg.content) return;
+
+  const cleanText = stripMarkdownForSpeech(msg.content);
+  if (!cleanText) {
+    toast('Nothing readable in this message.', 'info');
+    return;
+  }
+
+  _cleanupTtsAudio();
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+  stopMic();
+
+  STATE.speakingIdx = idx;
+  const ac = new AbortController();
+  STATE.ttsAbort = ac;
+  const timer = setTimeout(() => { try { ac.abort('timeout'); } catch (_) {} }, 12000);
+  renderChatMessages();
+
+  try {
+    const r = await apiFetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: ac.signal,
+      body: JSON.stringify({ text: cleanText }),
+    });
+    clearTimeout(timer);
+    if (STATE.speakingIdx !== idx) return; // stopped/switched meanwhile
+    if (!r.ok) throw new Error(`TTS HTTP ${r.status}`);
+
+    const blob = await r.blob();
+    if (!blob || blob.size < 100) throw new Error('Empty TTS audio');
+    if (STATE.speakingIdx !== idx) return;
+
+    const url = URL.createObjectURL(blob);
+    STATE.ttsAudioUrl = url;
+    const audio = new Audio(url);
+    STATE.ttsAudio = audio;
+    STATE.ttsAbort = null;
+
+    audio.onended = () => {
+      if (STATE.speakingIdx === idx) {
+        STATE.speakingIdx = null;
+        _cleanupTtsAudio();
+        renderChatMessages();
+      }
+    };
+    audio.onerror = () => {
+      if (STATE.speakingIdx !== idx) return;
+      _cleanupTtsAudio();
+      _speakWithBrowserFallback(cleanText, idx);
+    };
+
+    await audio.play();
+  } catch (e) {
+    clearTimeout(timer);
+    if (STATE.speakingIdx !== idx) return; // cancelled by user
+    _cleanupTtsAudio();
+    _speakWithBrowserFallback(cleanText, idx);
   }
 }
 

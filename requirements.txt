@@ -6,3 +6,4 @@ requests>=2.32.0
 psutil>=6.0.0
 werkzeug>=3.0.0
 tzdata>=2024.1
+edge-tts>=6.1.12
