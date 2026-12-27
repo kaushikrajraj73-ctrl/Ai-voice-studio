@@ -39,7 +39,7 @@ APP_NAME = "Kaushik AI Studio"
 OWNER_EMAIL = "kaushikrajraj73@gmail.com"
 HASH_METHOD = "pbkdf2:sha256:260000"  # low RAM, safe for Render Free tier (512MB)
 
-AI_REQ_TIMEOUT_SEC = 20  # strict 20s timeout on every upstream provider call
+AI_REQ_TIMEOUT_SEC = 15  # strict 15s timeout on every upstream provider call
 KEY_COOLDOWN_SEC = 60  # short 60s cooldown on 429 / rate-limit / timeout
 AUTH_COOLDOWN_SEC = 300  # 5-min cooldown on 401 / 403 auth errors
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap
@@ -80,16 +80,14 @@ PERSONAS_MAP = {p["id"]: p for p in PERSONAS}
 
 CHAT_MODELS: List[Dict[str, str]] = [
     {"id": "auto", "label": "Auto (Smart Best)", "provider": "auto"},
-    {"id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "provider": "gemini"},
-    {"id": "gemini-1.5-flash", "label": "Gemini 1.5 Flash", "provider": "gemini"},
     {"id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "label": "Cloudflare Llama 3.3 (70B)", "provider": "cloudflare"},
     {"id": "@cf/meta/llama-3.1-8b-instruct", "label": "Cloudflare Llama 3.1 (8B Fast)", "provider": "cloudflare"},
+    {"id": "gemini-auto", "label": "Gemini (Auto Latest)", "provider": "gemini"},
     {"id": "openrouter/free", "label": "OpenRouter Auto (Free)", "provider": "openrouter"},
 ]
 
-GEMINI_TEXT_FALLBACKS = ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
-GEMINI_VISION_MODELS = ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash"]
 GEMINI_MODELS_CACHE_TTL_SEC = 3600  # cache discovered models in memory for 1 hour
+CLOUDFLARE_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 CLOUDFLARE_TEXT_FALLBACKS = [
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "@cf/meta/llama-3.1-8b-instruct",
@@ -975,9 +973,24 @@ def prepare_image_payload(image_b64: str, image_mime: str = "image/jpeg") -> Tup
     return raw, exact_mime
 
 
+def _decode_resp_text(resp) -> str:
+    try:
+        resp.encoding = "utf-8"
+    except Exception:
+        pass
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)):
+        return raw.decode("utf-8", errors="replace")
+    txt = getattr(resp, "text", "")
+    return txt if isinstance(txt, str) else str(txt or "")
+
+
 def _safe_json(resp) -> Dict[str, Any]:
     try:
-        data = resp.json()
+        raw_text = _decode_resp_text(resp)
+        if not raw_text:
+            return {}
+        data = json.loads(raw_text)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -1017,6 +1030,8 @@ def _build_openai_messages(
     messages: List[Dict[str, str]],
     system_prompt: str = "",
     with_sys: bool = True,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
 ) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     if with_sys and system_prompt.strip():
@@ -1030,13 +1045,33 @@ def _build_openai_messages(
             out.append({"role": role, "content": content})
     if not with_sys and system_prompt.strip() and out:
         for item in out:
-            if item["role"] == "user":
+            if item["role"] == "user" and isinstance(item["content"], str):
                 item["content"] = f"Instructions:\n{system_prompt.strip()}\n\n{item['content']}"
                 break
+    if image_b64:
+        img_url = f"data:{image_mime or 'image/jpeg'};base64,{image_b64}"
+        attached = False
+        for item in reversed(out):
+            if item["role"] == "user":
+                txt = item["content"] if isinstance(item["content"], str) else "Please analyze this image carefully."
+                item["content"] = [
+                    {"type": "text", "text": txt},
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                ]
+                attached = True
+                break
+        if not attached:
+            out.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Please analyze this image carefully."},
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                ],
+            })
     return out
 
 
-# ================= UPSTREAM PROVIDER CALLERS (STRICT 20s TIMEOUT) =================
+# ================= UPSTREAM PROVIDER CALLERS (STRICT 15s TIMEOUT, UTF-8 SAFE) =================
 def call_gemini_text(
     api_key: str,
     model_id: str,
@@ -1054,9 +1089,10 @@ def call_gemini_text(
         "systemInstruction": {"parts": [{"text": system_prompt}]},
     }
     r = requests.post(url, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    r.encoding = "utf-8"
     data = _safe_json(r)
     if r.status_code != 200:
-        msg = data.get("error", {}).get("message") or (r.text or "")[:200]
+        msg = data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
         err = RuntimeError(f"HTTP {r.status_code}: {msg}")
         err.status_code = r.status_code  # type: ignore[attr-defined]
         err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
@@ -1089,18 +1125,19 @@ def stream_gemini_text(
         "systemInstruction": {"parts": [{"text": system_prompt}]},
     }
     with requests.post(url, json=payload, timeout=AI_REQ_TIMEOUT_SEC, stream=True) as r:
+        r.encoding = "utf-8"
         if r.status_code != 200:
             data = _safe_json(r)
-            msg = data.get("error", {}).get("message") or (r.text or "")[:200]
+            msg = data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
             err = RuntimeError(f"HTTP {r.status_code}: {msg}")
             err.status_code = r.status_code  # type: ignore[attr-defined]
             err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
             raise err
         emitted = False
-        for raw_line in r.iter_lines(decode_unicode=True):
+        for raw_line in r.iter_lines(decode_unicode=False):
             if not raw_line:
                 continue
-            line = raw_line.strip()
+            line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
             if not line.startswith("data:"):
                 continue
             chunk_str = line[5:].strip()
@@ -1128,6 +1165,8 @@ def call_cloudflare_text(
     model_id: str,
     messages: List[Dict[str, str]],
     system_prompt: str,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
 ) -> Tuple[str, str]:
@@ -1135,15 +1174,19 @@ def call_cloudflare_text(
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
     payload = {
         "model": model_id,
-        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "messages": _build_openai_messages(
+            messages, system_prompt=system_prompt, with_sys=True,
+            image_b64=image_b64, image_mime=image_mime,
+        ),
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
     r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    r.encoding = "utf-8"
     data = _safe_json(r)
     if r.status_code != 200:
         errs = data.get("errors") or []
-        msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or data.get("error", {}).get("message") or (r.text or "")[:200]
+        msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
         err = RuntimeError(f"HTTP {r.status_code}: {msg}")
         err.status_code = r.status_code  # type: ignore[attr-defined]
         err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
@@ -1165,6 +1208,8 @@ def stream_cloudflare_text(
     model_id: str,
     messages: List[Dict[str, str]],
     system_prompt: str,
+    image_b64: str = "",
+    image_mime: str = "image/jpeg",
     temperature: float = 0.7,
     max_tokens: int = 4096,
 ) -> Iterator[str]:
@@ -1172,16 +1217,20 @@ def stream_cloudflare_text(
     headers = {"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"}
     payload = {
         "model": model_id,
-        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "messages": _build_openai_messages(
+            messages, system_prompt=system_prompt, with_sys=True,
+            image_b64=image_b64, image_mime=image_mime,
+        ),
         "temperature": temperature,
         "max_tokens": max_tokens,
         "stream": True,
     }
     with requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC, stream=True) as r:
+        r.encoding = "utf-8"
         if r.status_code != 200:
             data = _safe_json(r)
             errs = data.get("errors") or []
-            msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or (r.text or "")[:200]
+            msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) or _decode_resp_text(r)[:200]
             err = RuntimeError(f"HTTP {r.status_code}: {msg}")
             err.status_code = r.status_code  # type: ignore[attr-defined]
             err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
@@ -1189,8 +1238,7 @@ def stream_cloudflare_text(
         ctype = (r.headers.get("Content-Type") or "").lower()
         if "text/event-stream" not in ctype:
             # Provider returned non-streaming JSON despite stream=True
-            raw = r.text
-            data = json.loads(raw) if raw else {}
+            data = _safe_json(r)
             choices = data.get("choices") or (data.get("result") or {}).get("choices") or []
             txt = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ((data.get("result") or {}).get("response") or "").strip()
             if not txt:
@@ -1198,10 +1246,10 @@ def stream_cloudflare_text(
             yield txt
             return
         emitted = False
-        for raw_line in r.iter_lines(decode_unicode=True):
+        for raw_line in r.iter_lines(decode_unicode=False):
             if not raw_line:
                 continue
-            line = raw_line.strip()
+            line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
             if not line.startswith("data:"):
                 continue
             chunk_str = line[5:].strip()
@@ -1246,15 +1294,17 @@ def call_openrouter_text(
         "max_tokens": max_tokens,
     }
     r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    r.encoding = "utf-8"
     data = _safe_json(r)
     if r.status_code == 400 and system_prompt.strip():
-        et = (data.get("error", {}).get("message") or r.text or "").lower()
+        et = (data.get("error", {}).get("message") or _decode_resp_text(r) or "").lower()
         if "system" in et or "developer" in et:
             payload["messages"] = _build_openai_messages(messages, system_prompt=system_prompt, with_sys=False)
             r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+            r.encoding = "utf-8"
             data = _safe_json(r)
     if r.status_code != 200:
-        msg = data.get("error", {}).get("message") or (r.text or "")[:200]
+        msg = data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
         err = RuntimeError(f"HTTP {r.status_code}: {msg}")
         err.status_code = r.status_code  # type: ignore[attr-defined]
         err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
@@ -1291,18 +1341,19 @@ def stream_openrouter_text(
         "stream": True,
     }
     with requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC, stream=True) as r:
+        r.encoding = "utf-8"
         if r.status_code != 200:
             data = _safe_json(r)
-            msg = data.get("error", {}).get("message") or (r.text or "")[:200]
+            msg = data.get("error", {}).get("message") or _decode_resp_text(r)[:200]
             err = RuntimeError(f"HTTP {r.status_code}: {msg}")
             err.status_code = r.status_code  # type: ignore[attr-defined]
             err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
             raise err
         emitted = False
-        for raw_line in r.iter_lines(decode_unicode=True):
+        for raw_line in r.iter_lines(decode_unicode=False):
             if not raw_line:
                 continue
-            line = raw_line.strip()
+            line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
             if not line.startswith("data:"):
                 continue
             chunk_str = line[5:].strip()
@@ -1344,31 +1395,19 @@ _GEMINI_EXCLUDED_SUBSTRINGS = (
     "live",
 )
 
-_GEMINI_PREFERRED_ORDER = [
-    "gemini-2.5-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-8b",
-]
-
 
 def _rank_gemini_model(model_id: str) -> Tuple[int, float, int, int, str]:
     mid = model_id.lower()
     is_unstable = 1 if any(tag in mid for tag in ("-exp", "experimental", "-preview")) else 0
-    if mid in _GEMINI_PREFERRED_ORDER:
-        return (0, float(_GEMINI_PREFERRED_ORDER.index(mid)), is_unstable, 0, mid)
-
     m_ver = re.search(r"gemini-(\d+(?:\.\d+)?)", mid)
     ver = float(m_ver.group(1)) if m_ver else 0.0
+    if "flash" in mid and "lite" not in mid:
+        return (0, -ver, is_unstable, 0, mid)
     if "flash-lite" in mid:
-        return (1, -ver, is_unstable, 1, mid)
-    if "flash" in mid:
-        return (1, -ver, is_unstable, 0, mid)
+        return (0, -ver, is_unstable, 1, mid)
     if "pro" in mid:
-        return (2, -ver, is_unstable, 0, mid)
-    return (3, -ver, is_unstable, 0, mid)
+        return (1, -ver, is_unstable, 0, mid)
+    return (2, -ver, is_unstable, 0, mid)
 
 
 def invalidate_gemini_models_cache():
@@ -1377,12 +1416,60 @@ def invalidate_gemini_models_cache():
         _GEMINI_MODELS_CACHE["fetched_at"] = 0.0
 
 
+def get_working_gemini_models(api_key: str, force_refresh: bool = False) -> List[str]:
+    """
+    Call GET https://generativelanguage.googleapis.com/v1beta/models?key={api_key},
+    filter for models whose supportedGenerationMethods includes 'generateContent',
+    prefer latest vision-capable Flash/Pro models, and cache in memory for 1 hour.
+    """
+    key = (api_key or "").strip()
+    now = time.time()
+    if not force_refresh:
+        with _GEMINI_MODELS_LOCK:
+            cached = list(_GEMINI_MODELS_CACHE.get("models") or [])
+            fetched_at = float(_GEMINI_MODELS_CACHE.get("fetched_at") or 0.0)
+            if cached and (now - fetched_at) < GEMINI_MODELS_CACHE_TTL_SEC:
+                return cached
+    if not key:
+        return []
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(key, safe='')}"
+    r = requests.get(url, timeout=AI_REQ_TIMEOUT_SEC)
+    r.encoding = "utf-8"
+    if r.status_code != 200:
+        log.warning("[Gemini:Discovery] HTTP %s while listing models", r.status_code)
+        return []
+    data = _safe_json(r)
+    raw_models = data.get("models") or []
+    valid: List[str] = []
+    seen = set()
+    for item in raw_models:
+        if not isinstance(item, dict):
+            continue
+        methods = item.get("supportedGenerationMethods") or []
+        if "generateContent" not in methods:
+            continue
+        full_name = str(item.get("name") or "").strip()
+        bare = full_name.split("/", 1)[1] if full_name.startswith("models/") else full_name
+        bare_low = bare.lower()
+        if not bare_low.startswith("gemini-"):
+            continue
+        if any(bad in bare_low for bad in _GEMINI_EXCLUDED_SUBSTRINGS):
+            continue
+        if bare not in seen:
+            seen.add(bare)
+            valid.append(bare)
+
+    if valid:
+        valid.sort(key=_rank_gemini_model)
+        with _GEMINI_MODELS_LOCK:
+            _GEMINI_MODELS_CACHE["models"] = valid
+            _GEMINI_MODELS_CACHE["fetched_at"] = time.time()
+        log.info("[Gemini:Discovery] Cached %d generateContent models for 1h: %s", len(valid), valid[:10])
+    return list(valid)
+
+
 def discover_gemini_models(candidate_keys: Optional[List[str]] = None, force_refresh: bool = False) -> List[str]:
-    """
-    Call GET https://generativelanguage.googleapis.com/v1beta/models?key=<GEMINI_API_KEY>,
-    filter to models whose supportedGenerationMethods includes 'generateContent',
-    rank preferring latest vision-capable Flash/Pro models, and cache for 1 hour in memory.
-    """
     now = time.time()
     if not force_refresh:
         with _GEMINI_MODELS_LOCK:
@@ -1396,51 +1483,21 @@ def discover_gemini_models(candidate_keys: Optional[List[str]] = None, force_ref
         keys_to_try = [e.key for e in KEY_POOL.get_candidates("gemini", skip_cooling=False)]
 
     if not keys_to_try:
-        return list(GEMINI_VISION_MODELS)
+        return []
 
     for api_key in keys_to_try:
         try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models?key={urllib.parse.quote(api_key, safe='')}"
-            r = requests.get(url, timeout=10)
-            if r.status_code != 200:
-                log.warning("[Gemini:Discovery] HTTP %s while listing models", r.status_code)
-                continue
-            data = _safe_json(r)
-            raw_models = data.get("models") or []
-            valid: List[str] = []
-            seen = set()
-            for item in raw_models:
-                if not isinstance(item, dict):
-                    continue
-                methods = item.get("supportedGenerationMethods") or []
-                if "generateContent" not in methods:
-                    continue
-                full_name = str(item.get("name") or "").strip()
-                bare = full_name.split("/", 1)[1] if full_name.startswith("models/") else full_name
-                bare_low = bare.lower()
-                if not bare_low.startswith("gemini-"):
-                    continue
-                if any(bad in bare_low for bad in _GEMINI_EXCLUDED_SUBSTRINGS):
-                    continue
-                if bare not in seen:
-                    seen.add(bare)
-                    valid.append(bare)
-
-            if valid:
-                valid.sort(key=_rank_gemini_model)
-                with _GEMINI_MODELS_LOCK:
-                    _GEMINI_MODELS_CACHE["models"] = valid
-                    _GEMINI_MODELS_CACHE["fetched_at"] = time.time()
-                log.info("[Gemini:Discovery] Cached %d generateContent models for 1h: %s", len(valid), valid[:10])
-                return list(valid)
+            models = get_working_gemini_models(api_key, force_refresh=force_refresh)
+            if models:
+                return models
         except Exception as e:
             log.warning("[Gemini:Discovery] failed: %s", str(e)[:140])
 
-    log.warning("[Gemini:Discovery] Could not fetch live models — using fallback list: %s", GEMINI_VISION_MODELS)
-    return list(GEMINI_VISION_MODELS)
+    log.warning("[Gemini:Discovery] Could not fetch live Gemini models — will fall back to Cloudflare")
+    return []
 
 
-# ================= SMART ROUTER (GEMINI-ONLY FOR IMAGES; GEMINI -> CF -> OR FOR TEXT) =================
+# ================= SINGLE-CALL SMART ROUTER (CF -> GEMINI -> OR FOR TEXT; GEMINI -> CF VISION FOR IMAGES) =================
 def _compute_route_plan(
     selected_model: str,
     has_image: bool,
@@ -1448,40 +1505,44 @@ def _compute_route_plan(
 ) -> Tuple[List[str], Dict[str, List[str]]]:
     sel = (selected_model or "auto").strip()
     if has_image:
-        # STRICT RULE: Image requests route ONLY to Gemini Vision using dynamically discovered models.
-        # NEVER fall back to Cloudflare or OpenRouter text-only models!
+        # Try dynamically discovered Gemini vision models across all Gemini keys first,
+        # then automatically fall back to Cloudflare Vision (@cf/meta/llama-3.2-11b-vision-instruct).
         discovered = discover_gemini_models(gemini_keys)
-        if sel != "auto" and sel in discovered:
+        if sel not in ("auto", "gemini-auto") and sel in discovered:
             gem_models = [sel] + [m for m in discovered if m != sel]
         else:
             gem_models = list(discovered)
-        return ["gemini"], {"gemini": gem_models}
+        return ["gemini", "cloudflare"], {
+            "gemini": gem_models,
+            "cloudflare": [CLOUDFLARE_VISION_MODEL],
+        }
 
-    if sel != "auto" and sel.startswith("gemini-"):
+    if sel == "gemini-auto" or (sel != "auto" and sel.startswith("gemini-")):
         discovered = discover_gemini_models(gemini_keys)
-        gem_models = [sel] + [m for m in discovered if m != sel][:3]
+        gem_models = ([sel] + [m for m in discovered if m != sel][:3]) if (sel != "gemini-auto" and sel in discovered) else discovered[:3]
         order = ["gemini", "cloudflare", "openrouter"]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
-        or_models = OPENROUTER_TEXT_FALLBACKS[:2]
+        or_models = OPENROUTER_TEXT_FALLBACKS[:1]
     elif sel != "auto" and sel.startswith("@cf/"):
         discovered = discover_gemini_models(gemini_keys)
         order = ["cloudflare", "gemini", "openrouter"]
-        gem_models = discovered[:3]
+        gem_models = discovered[:2]
         cf_models = [sel] + [m for m in CLOUDFLARE_TEXT_FALLBACKS if m != sel][:1]
-        or_models = OPENROUTER_TEXT_FALLBACKS[:2]
+        or_models = OPENROUTER_TEXT_FALLBACKS[:1]
     elif sel != "auto" and "/" in sel:
         discovered = discover_gemini_models(gemini_keys)
-        order = ["openrouter", "gemini", "cloudflare"]
-        gem_models = discovered[:3]
+        order = ["openrouter", "cloudflare", "gemini"]
+        gem_models = discovered[:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = [sel] + [m for m in OPENROUTER_TEXT_FALLBACKS if m != sel][:1]
     else:
+        # Auto (Smart Best): Cloudflare Llama 3.3 (70B) -> Gemini (latest discovered) -> OpenRouter Auto (Free)
         discovered = discover_gemini_models(gemini_keys)
-        order = ["gemini", "cloudflare", "openrouter"]
-        gem_models = discovered[:3]
+        order = ["cloudflare", "gemini", "openrouter"]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
-        or_models = OPENROUTER_TEXT_FALLBACKS[:2]
-    return order, {"gemini": gem_models, "cloudflare": cf_models, "openrouter": or_models}
+        gem_models = discovered[:2]
+        or_models = OPENROUTER_TEXT_FALLBACKS[:1]
+    return order, {"cloudflare": cf_models, "gemini": gem_models, "openrouter": or_models}
 
 
 def route_ai_text(
@@ -1498,12 +1559,20 @@ def route_ai_text(
     has_image = bool(image_b64)
     gem_cands_all = KEY_POOL.get_candidates("gemini", user_keys=ukeys.get("gemini"), skip_cooling=False)
     order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
+    primary_prov = order[0]
     attempts: List[str] = []
 
     if has_image:
-        log.info("[AI:Vision] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"][:6])
+        log.info(
+            "[AI:Vision] routing Gemini -> CF Vision fallback mime=%s b64_bytes=%d gem_models=%s cf_model=%s",
+            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL,
+        )
 
     def _try_provider(prov: str, skip_cooling: bool) -> Optional[Dict[str, Any]]:
+        models = models_map.get(prov) or []
+        if not models:
+            attempts.append(f"{prov}: no discovered models")
+            return None
         cands = KEY_POOL.get_candidates(
             prov,
             user_keys=ukeys.get(prov) if prov != "cloudflare" else None,
@@ -1513,7 +1582,7 @@ def route_ai_text(
         if not cands:
             attempts.append(f"{prov}: no healthy keys available")
             return None
-        models = models_map[prov]
+        is_fallback = (prov != primary_prov)
         for entry in cands:
             for mod in models:
                 try:
@@ -1528,6 +1597,7 @@ def route_ai_text(
                     elif prov == "cloudflare":
                         text, actual_model = call_cloudflare_text(
                             entry.extra, entry.key, mod, messages, system_prompt,
+                            image_b64=image_b64, image_mime=image_mime,
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     else:
@@ -1537,10 +1607,16 @@ def route_ai_text(
                         )
                     KEY_POOL.mark_entry_success(prov, entry)
                     if has_image:
-                        log.info("[AI:Vision:SUCCESS] model=%s via %s in %.2fs", actual_model, entry.label, time.time() - t0)
+                        log.info("[AI:Vision:SUCCESS] provider=%s model=%s via %s fallback=%s in %.2fs", prov, actual_model, entry.label, is_fallback, time.time() - t0)
                     else:
-                        log.info("[AI:OK] %s/%s via %s in %.2fs", prov, actual_model, entry.label, time.time() - t0)
-                    return {"text": text, "provider": prov, "model": actual_model, "key_label": entry.label}
+                        log.info("[AI:OK] %s/%s via %s fallback=%s in %.2fs", prov, actual_model, entry.label, is_fallback, time.time() - t0)
+                    return {
+                        "text": text,
+                        "provider": prov,
+                        "model": actual_model,
+                        "key_label": entry.label,
+                        "fallback": is_fallback,
+                    }
                 except Exception as e:
                     sc = getattr(e, "status_code", None)
                     ra = getattr(e, "retry_after", KEY_COOLDOWN_SEC)
@@ -1566,8 +1642,8 @@ def route_ai_text(
 
     summary = " | ".join(attempts[-6:])
     if has_image:
-        log.error("[AI:Vision] ALL Gemini Vision keys failed: %s", summary)
-        raise RuntimeError(f"Image analysis failed — all Gemini Vision keys failed. ({summary})")
+        log.error("[AI:Vision] ALL Gemini & Cloudflare Vision attempts failed: %s", summary)
+        raise RuntimeError(f"Image analysis failed across Gemini and Cloudflare Vision. ({summary})")
     log.error("[AI:ALL_FAILED] %s", summary)
     raise RuntimeError(f"All AI providers failed or are rate-limited. ({summary})")
 
@@ -1590,13 +1666,21 @@ def iter_ai_stream(
     has_image = bool(image_b64)
     gem_cands_all = KEY_POOL.get_candidates("gemini", user_keys=ukeys.get("gemini"), skip_cooling=False)
     order, models_map = _compute_route_plan(selected_model, has_image, gemini_keys=[e.key for e in gem_cands_all])
+    primary_prov = order[0]
     attempts: List[str] = []
 
     if has_image:
-        log.info("[AI:Vision:Stream] STRICT Gemini-only routing mime=%s b64_bytes=%d models=%s", image_mime, len(image_b64), models_map["gemini"][:6])
+        log.info(
+            "[AI:Vision:Stream] routing Gemini -> CF Vision fallback mime=%s b64_bytes=%d gem_models=%s cf_model=%s",
+            image_mime, len(image_b64), models_map["gemini"][:6], CLOUDFLARE_VISION_MODEL,
+        )
 
     for skip_cooling in (True, False):
         for prov in order:
+            models = models_map.get(prov) or []
+            if not models:
+                attempts.append(f"{prov}: no discovered models")
+                continue
             cands = KEY_POOL.get_candidates(
                 prov,
                 user_keys=ukeys.get(prov) if prov != "cloudflare" else None,
@@ -1606,7 +1690,7 @@ def iter_ai_stream(
             if not cands:
                 attempts.append(f"{prov}: no healthy keys")
                 continue
-            models = models_map[prov]
+            is_fallback = (prov != primary_prov)
             for entry in cands:
                 for mod in models:
                     emitted_parts: List[str] = []
@@ -1621,6 +1705,7 @@ def iter_ai_stream(
                         elif prov == "cloudflare":
                             gen = stream_cloudflare_text(
                                 entry.extra, entry.key, mod, messages, system_prompt,
+                                image_b64=image_b64, image_mime=image_mime,
                                 temperature=temperature, max_tokens=max_tokens,
                             )
                         else:
@@ -1631,7 +1716,7 @@ def iter_ai_stream(
 
                         for chunk in gen:
                             if not emitted_parts:
-                                yield {"type": "meta", "provider": prov, "model": mod, "key_label": entry.label}
+                                yield {"type": "meta", "provider": prov, "model": mod, "key_label": entry.label, "fallback": is_fallback}
                             emitted_parts.append(chunk)
                             yield {"type": "delta", "text": chunk}
 
@@ -1640,10 +1725,10 @@ def iter_ai_stream(
                             raise RuntimeError("Empty response from stream")
                         KEY_POOL.mark_entry_success(prov, entry)
                         if has_image:
-                            log.info("[AI:Vision:SUCCESS] model=%s via %s in %.2fs", mod, entry.label, time.time() - t0)
+                            log.info("[AI:Vision:SUCCESS] provider=%s model=%s via %s fallback=%s in %.2fs", prov, mod, entry.label, is_fallback, time.time() - t0)
                         else:
-                            log.info("[AI:Stream:OK] %s/%s via %s in %.2fs", prov, mod, entry.label, time.time() - t0)
-                        yield {"type": "done", "reply": full_text, "provider": prov, "model": mod, "key_label": entry.label}
+                            log.info("[AI:Stream:OK] %s/%s via %s fallback=%s in %.2fs", prov, mod, entry.label, is_fallback, time.time() - t0)
+                        yield {"type": "done", "reply": full_text, "provider": prov, "model": mod, "key_label": entry.label, "fallback": is_fallback}
                         return
                     except Exception as e:
                         sc = getattr(e, "status_code", None)
@@ -1653,7 +1738,7 @@ def iter_ai_stream(
                         log.warning("[AI:Stream:FAIL] %s / %s [%s]: %s", prov, entry.label, mod, msg[:200])
                         if emitted_parts:
                             partial = "".join(emitted_parts).strip()
-                            yield {"type": "done", "reply": partial, "provider": prov, "model": mod, "partial": True}
+                            yield {"type": "done", "reply": partial, "provider": prov, "model": mod, "fallback": is_fallback, "partial": True}
                             return
                         if prov == "gemini" and sc in (400, 404) and mod != models[-1]:
                             continue
@@ -1664,14 +1749,14 @@ def iter_ai_stream(
 
     summary = " | ".join(attempts[-6:])
     if has_image:
-        log.error("[AI:Vision:Stream] ALL Gemini Vision keys failed: %s", summary)
-        yield {"type": "error", "detail": f"Image analysis failed — all Gemini Vision keys failed. ({summary})"}
+        log.error("[AI:Vision:Stream] ALL Gemini & Cloudflare Vision attempts failed: %s", summary)
+        yield {"type": "error", "detail": f"Image analysis failed across Gemini and Cloudflare Vision. ({summary})"}
     else:
         log.error("[AI:Stream:ALL_FAILED] %s", summary)
         yield {"type": "error", "detail": f"All AI providers failed or are rate-limited. ({summary})"}
 
 
-# ================= FASTAPI APP & NO-CACHE MIDDLEWARE =================
+# ================= FASTAPI APP & NO-CACHE / UTF-8 MIDDLEWARE =================
 app = FastAPI(title=APP_NAME)
 os.makedirs(STATIC_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -1684,6 +1769,9 @@ async def no_cache_api_middleware(request: Request, call_next):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+        ct = (response.headers.get("Content-Type") or "").lower()
+        if ct.startswith("application/json") and "charset=" not in ct:
+            response.headers["Content-Type"] = "application/json; charset=utf-8"
     return response
 
 
@@ -1967,7 +2055,7 @@ def api_reset_memory(
     return res
 
 
-# ================= CHAT & STREAMING CHAT (STRICT GEMINI VISION) =================
+# ================= CHAT & STREAMING CHAT (GEMINI -> CF VISION FALLBACK) =================
 def _prepare_chat_inputs(req: ChatReq) -> Tuple[List[Dict[str, str]], str, str, str, bool]:
     img_b64, img_mime = ("", "image/jpeg")
     if req.image_b64:
@@ -2019,6 +2107,7 @@ async def api_chat(
         "reply": res["text"],
         "model": res["model"],
         "provider": res["provider"],
+        "fallback": bool(res.get("fallback", False)),
         "ist": _now_ist_str(),
     }
 
@@ -2064,7 +2153,7 @@ def api_chat_stream(
 
     return StreamingResponse(
         event_gen(),
-        media_type="text/event-stream",
+        media_type="text/event-stream; charset=utf-8",
         headers={
             "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             "X-Accel-Buffering": "no",

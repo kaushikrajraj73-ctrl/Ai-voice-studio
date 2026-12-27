@@ -33,6 +33,10 @@ const STATE = {
   pendingPhoto: null, // { dataUrl, b64, mime, name }
   chatAbort: null,
   chatStreaming: false,
+  micLang: 'hi-IN',
+  micActive: false,
+  micRecog: null,
+  speakingIdx: null,
 };
 
 function cloneDefaults() {
@@ -336,6 +340,8 @@ async function handleAuthSubmit(ev) {
 }
 
 function clearInMemorySessionUI() {
+  stopMic();
+  stopSpeakingReply();
   if (STATE.chatAbort) { try { STATE.chatAbort.abort(); } catch (_) {} STATE.chatAbort = null; }
   STATE.chatStreaming = false;
   if (STATE.db) { try { STATE.db.close(); } catch (_) {} STATE.db = null; }
@@ -557,6 +563,8 @@ async function clearAndResetMemory() {
   const btn = document.getElementById('btnResetMemory');
   if (btn) btn.disabled = true;
   try {
+    stopMic();
+    stopSpeakingReply();
     if (STATE.chatAbort) { try { STATE.chatAbort.abort(); } catch (_) {} STATE.chatAbort = null; }
     // 1. Wipe browser localStorage chat/memory keys (keep auth session & theme/keys intact)
     const keep = new Set([SESSION_KEYS.token, SESSION_KEYS.email, lsKey('settings')]);
@@ -806,6 +814,8 @@ function getActiveChat() {
 }
 
 function createNewChat() {
+  stopMic();
+  stopSpeakingReply();
   if (STATE.chatAbort) { try { STATE.chatAbort.abort(); } catch (_) {} STATE.chatAbort = null; }
   STATE.chatStreaming = false;
   STATE.activeChatId = null;
@@ -820,6 +830,8 @@ function createNewChat() {
 }
 
 function selectChat(id) {
+  stopMic();
+  stopSpeakingReply();
   if (STATE.chatAbort) { try { STATE.chatAbort.abort(); } catch (_) {} STATE.chatAbort = null; }
   STATE.chatStreaming = false;
   STATE.activeChatId = id;
@@ -844,6 +856,7 @@ async function renameChat(id, ev) {
 async function deleteChat(id, ev) {
   ev.stopPropagation();
   if (!confirm('Delete this chat?')) return;
+  stopSpeakingReply();
   await idbDelete('chats', id);
   STATE.chats = STATE.chats.filter((c) => c.id !== id);
   if (STATE.activeChatId === id) STATE.activeChatId = STATE.chats.length ? STATE.chats[0].id : null;
@@ -873,14 +886,21 @@ function renderChatHistoryList() {
   `).join('');
 }
 
-function formatShortModelName(modelId) {
+function formatShortModelName(modelId, provider = '', isFallback = false) {
   const m = String(modelId || '').trim();
+  const prov = String(provider || '').trim().toLowerCase();
   if (!m) return '';
-  if (m.includes('llama-3.3-70b')) return 'CF Llama 3.3 70B';
-  if (m.includes('llama-3.1-8b')) return 'CF Llama 3.1 8B';
-  if (m.startsWith('gemini-')) return m;
-  if (m.includes('/')) return m.split('/').pop().replace(':free', ' (free)');
-  return m;
+  let label = m;
+  if (m.includes('llama-3.3-70b')) label = 'Cloudflare Llama 3.3 (70B)';
+  else if (m.includes('llama-3.2-11b-vision')) label = 'CF Llama 3.2 Vision';
+  else if (m.includes('llama-3.1-8b')) label = 'Cloudflare Llama 3.1 (8B)';
+  else if (m.startsWith('gemini-')) label = `Gemini (${m})`;
+  else if (prov === 'openrouter' || m.startsWith('openrouter/')) {
+    label = m === 'openrouter/free' ? 'OpenRouter' : `OpenRouter (${m.split('/').pop().replace(':free', '')})`;
+  } else if (m.includes('/')) {
+    label = m.split('/').pop().replace(':free', ' (free)');
+  }
+  return isFallback ? `Fallback: ${label}` : label;
 }
 
 function renderChatMessages() {
@@ -892,7 +912,7 @@ function renderChatMessages() {
       <div class="empty-state">
         <img src="/static/icon.svg" alt="" class="empty-logo" />
         <h2>Kaushik AI Studio</h2>
-        <p>Fast, accurate Chat &amp; Gemini Vision in Hindi, Hinglish, and English.</p>
+        <p>Fast, accurate Chat &amp; Vision in Hindi, Hinglish, and English.</p>
         <div class="starter-grid">
           <div class="starter-card" onclick="useStarter('Aaj ka exact date aur time kya hai IST mein?')">
             <strong>Live IST Date &amp; Time</strong>Ask current date, day &amp; time in India
@@ -925,13 +945,15 @@ function renderChatMessages() {
           </div>
         </div>`;
     }
+    const isSpeaking = STATE.speakingIdx === idx;
     const badge = m.model
-      ? `<span class="msg-model-badge" title="${esc((m.provider ? m.provider + ' • ' : '') + m.model)}">${esc(formatShortModelName(m.model))}</span>`
+      ? `<span class="msg-model-badge" title="${esc((m.provider ? m.provider + ' • ' : '') + m.model)}">${esc(formatShortModelName(m.model, m.provider, Boolean(m.fallback)))}</span>`
       : '';
     return `
       <div class="msg-row assistant">
         <div class="msg-bubble">${renderMarkdown(m.content)}</div>
         <div class="msg-actions">
+          <button class="msg-act-btn ${isSpeaking ? 'active' : ''}" type="button" onclick="toggleSpeakReply(${idx})" title="${isSpeaking ? 'Stop reading' : 'Read aloud (Google Hindi / browser voice)'}">${isSpeaking ? '■ Stop' : '🔊 Listen'}</button>
           <button class="msg-act-btn" type="button" onclick="copyChatMsg(${idx})">Copy</button>
           <button class="msg-act-btn" type="button" onclick="regenerateReply(${idx})">Regenerate</button>
           ${badge}
@@ -972,6 +994,7 @@ function handleSendOrStopChat() {
     if (STATE.chatAbort) { try { STATE.chatAbort.abort(); } catch (_) {} }
     return;
   }
+  stopMic();
   sendChatMessage();
 }
 
@@ -1077,6 +1100,7 @@ async function fetchChatReplyStream(chat, attach = {}) {
           content: '',
           model: meta.model || '',
           provider: meta.provider || '',
+          fallback: Boolean(meta.fallback),
           ts: Date.now(),
         };
         chat.messages.push(streamMsg);
@@ -1090,6 +1114,7 @@ async function fetchChatReplyStream(chat, attach = {}) {
       } else {
         if (meta.model) streamMsg.model = meta.model;
         if (meta.provider) streamMsg.provider = meta.provider;
+        if (typeof meta.fallback === 'boolean') streamMsg.fallback = meta.fallback;
       }
     };
 
@@ -1117,6 +1142,7 @@ async function fetchChatReplyStream(chat, attach = {}) {
           if (ev.reply) streamMsg.content = ev.reply;
           if (ev.model) streamMsg.model = ev.model;
           if (ev.provider) streamMsg.provider = ev.provider;
+          if (typeof ev.fallback === 'boolean') streamMsg.fallback = ev.fallback;
         } else if (ev.type === 'error') {
           throw new Error(ev.detail || 'AI provider failed');
         }
@@ -1346,6 +1372,244 @@ async function exportAdminLogs(format = 'csv') {
 }
 
 /* ============================================================
+ * LIGHTWEIGHT BROWSER-NATIVE MIC (SpeechRecognition)
+ * Zero backend calls, zero API cost
+ * ============================================================ */
+function toggleMicLang() {
+  STATE.micLang = STATE.micLang === 'hi-IN' ? 'en-IN' : 'hi-IN';
+  const btn = document.getElementById('micLangBtn');
+  if (btn) btn.textContent = STATE.micLang;
+  if (STATE.micActive) {
+    stopMic();
+    toggleMic();
+  } else {
+    toast(`Voice input language: ${STATE.micLang}`);
+  }
+}
+
+function setMicButtonUI(active) {
+  const btn = document.getElementById('micBtn');
+  if (!btn) return;
+  btn.classList.toggle('listening', Boolean(active));
+  btn.title = active ? 'Stop listening' : 'Voice input (Speech-to-Text)';
+  btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+}
+
+function stopMic() {
+  STATE.micActive = false;
+  if (STATE.micRecog) {
+    try { STATE.micRecog.onend = null; STATE.micRecog.stop(); } catch (_) {}
+    STATE.micRecog = null;
+  }
+  setMicButtonUI(false);
+}
+
+function toggleMic() {
+  if (STATE.micActive) {
+    stopMic();
+    return;
+  }
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    toast('Voice input is not supported in this browser. Try Chrome or Edge.', 'error');
+    return;
+  }
+  stopSpeakingReply();
+  const inp = document.getElementById('chatInput');
+  const baseText = inp && inp.value ? (inp.value.trimEnd() + ' ') : '';
+  let finalText = '';
+  try {
+    const rec = new SR();
+    rec.lang = STATE.micLang || 'hi-IN';
+    rec.interimResults = true;
+    rec.continuous = true;
+    rec.maxAlternatives = 1;
+
+    rec.onstart = () => {
+      STATE.micActive = true;
+      setMicButtonUI(true);
+      toast(`Listening (${rec.lang})...`);
+    };
+
+    rec.onresult = (event) => {
+      let interim = '';
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = (event.results[i][0] && event.results[i][0].transcript) || '';
+        if (event.results[i].isFinal) {
+          finalText += transcript.trim() + ' ';
+        } else {
+          interim += transcript;
+        }
+      }
+      if (inp) {
+        inp.value = (baseText + finalText + interim).trimStart();
+        autoGrowInput(inp);
+        saveDraft();
+      }
+    };
+
+    rec.onerror = (ev) => {
+      const code = (ev && ev.error) || '';
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        toast('Microphone permission denied. Please allow mic access in browser settings.', 'error');
+      } else if (code === 'audio-capture') {
+        toast('No microphone found on this device.', 'error');
+      } else if (code && code !== 'aborted' && code !== 'no-speech') {
+        toast(`Mic error: ${code}`, 'error');
+      }
+      stopMic();
+    };
+
+    rec.onend = () => {
+      STATE.micActive = false;
+      STATE.micRecog = null;
+      setMicButtonUI(false);
+    };
+
+    STATE.micRecog = rec;
+    rec.start();
+  } catch (e) {
+    stopMic();
+    toast(e.message || 'Could not start microphone.', 'error');
+  }
+}
+
+/* ============================================================
+ * LIGHTWEIGHT BROWSER-NATIVE SPEAKER (window.speechSynthesis ONLY)
+ * Zero backend calls, zero API cost — prefers Google हिन्दी
+ * ============================================================ */
+let _cachedSpeechVoices = [];
+
+function _refreshSpeechVoices() {
+  if (!('speechSynthesis' in window) || typeof window.speechSynthesis.getVoices !== 'function') {
+    _cachedSpeechVoices = [];
+    return [];
+  }
+  const list = window.speechSynthesis.getVoices() || [];
+  if (list.length) _cachedSpeechVoices = list;
+  return _cachedSpeechVoices;
+}
+
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  _refreshSpeechVoices();
+  window.speechSynthesis.onvoiceschanged = () => { _refreshSpeechVoices(); };
+}
+
+function pickBestHindiVoice(voicesInput = null) {
+  const voices = Array.isArray(voicesInput) && voicesInput.length ? voicesInput : _refreshSpeechVoices();
+  if (!voices.length) return null;
+  const norm = (v) => ({
+    voice: v,
+    name: String(v.name || '').trim(),
+    nameLow: String(v.name || '').trim().toLowerCase(),
+    langLow: String(v.lang || '').trim().toLowerCase().replace('_', '-'),
+  });
+  const items = voices.map(norm);
+
+  // 1) "Google हिन्दी" or any hi-IN voice containing "Google"
+  const googleHindiExact = items.find((x) => x.name.includes('Google हिन्दी') || x.nameLow.includes('google hindi'));
+  if (googleHindiExact) return googleHindiExact.voice;
+  const googleHiIn = items.find((x) => x.langLow === 'hi-in' && x.nameLow.includes('google'));
+  if (googleHiIn) return googleHiIn.voice;
+
+  // 2) any hi-IN voice (or hi* fallback)
+  const anyHiIn = items.find((x) => x.langLow === 'hi-in');
+  if (anyHiIn) return anyHiIn.voice;
+  const anyHi = items.find((x) => x.langLow.startsWith('hi'));
+  if (anyHi) return anyHi.voice;
+
+  // 3) "Google UK English Male" / en-IN voice
+  const googleUkMale = items.find((x) => x.nameLow === 'google uk english male' || x.nameLow.includes('google uk english male'));
+  if (googleUkMale) return googleUkMale.voice;
+  const anyEnIn = items.find((x) => x.langLow === 'en-in');
+  if (anyEnIn) return anyEnIn.voice;
+
+  return null;
+}
+
+function stripMarkdownForSpeech(raw) {
+  let txt = String(raw || '');
+  txt = txt.replace(/```[\s\S]*?```/g, ' code block omitted. ');
+  txt = txt.replace(/`([^`]+)`/g, '$1');
+  txt = txt.replace(/https?:\/\/\S+/gi, '');
+  txt = txt.replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1');
+  txt = txt.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
+  txt = txt.replace(/^#{1,6}\s*/gm, '');
+  txt = txt.replace(/[*_~>|]/g, ' ');
+  // Remove most emoji / pictographs so speech stays natural
+  txt = txt.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '');
+  txt = txt.replace(/\s+/g, ' ').trim();
+  return txt;
+}
+
+function stopSpeakingReply() {
+  const prev = STATE.speakingIdx;
+  STATE.speakingIdx = null;
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+  }
+  if (prev !== null) renderChatMessages();
+}
+
+function toggleSpeakReply(idx) {
+  if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+    toast('Text-to-Speech is not supported in this browser.', 'error');
+    return;
+  }
+  if (STATE.speakingIdx === idx) {
+    stopSpeakingReply();
+    return;
+  }
+  const chat = getActiveChat();
+  const msg = chat && chat.messages && chat.messages[idx];
+  if (!msg || !msg.content) return;
+
+  const cleanText = stripMarkdownForSpeech(msg.content);
+  if (!cleanText) {
+    toast('Nothing readable in this message.', 'info');
+    return;
+  }
+
+  try { window.speechSynthesis.cancel(); } catch (_) {}
+  stopMic();
+
+  const utterance = new SpeechSynthesisUtterance(cleanText);
+  const voice = pickBestHindiVoice();
+  if (voice) utterance.voice = voice;
+  utterance.lang = 'hi-IN';
+  utterance.rate = 1.0;
+  utterance.pitch = 1.0;
+
+  STATE.speakingIdx = idx;
+  renderChatMessages();
+
+  utterance.onend = () => {
+    if (STATE.speakingIdx === idx) {
+      STATE.speakingIdx = null;
+      renderChatMessages();
+    }
+  };
+  utterance.onerror = (ev) => {
+    if (STATE.speakingIdx === idx) {
+      STATE.speakingIdx = null;
+      renderChatMessages();
+    }
+    const err = (ev && ev.error) || '';
+    if (err && err !== 'canceled' && err !== 'interrupted') {
+      toast('Could not play browser speech.', 'error');
+    }
+  };
+
+  try {
+    window.speechSynthesis.speak(utterance);
+  } catch (e) {
+    STATE.speakingIdx = null;
+    renderChatMessages();
+    toast(e.message || 'Speech playback failed.', 'error');
+  }
+}
+
+/* ============================================================
  * INIT
  * ============================================================ */
 document.addEventListener('DOMContentLoaded', () => {
@@ -1360,3 +1624,4 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   initApp();
 });
+
