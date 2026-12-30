@@ -536,7 +536,7 @@ function populateSelectors() {
     ? STATE.unifiedModels.filter((id) => id && id !== 'auto')
     : [];
   const uniHtml = uniList.length
-    ? `<optgroup label="Unified Free API Models">${uniList.map((id) => `<option value="unified:${esc(id)}">${esc(id)}</option>`).join('')}</optgroup>`
+    ? `<optgroup label="Unified Free API (All Models)">${uniList.map((id) => `<option value="unified:${esc(id)}">${esc(id)}</option>`).join('')}</optgroup>`
     : '';
   cm.innerHTML = baseHtml + uniHtml;
   const cur = (STATE.settings && STATE.settings.model) || 'auto';
@@ -678,24 +678,25 @@ async function refreshSettingsStatus() {
   if (!el) return;
   el.textContent = 'Checking live status...';
   try {
-    const r = await apiFetch('/api/settings/status');
+    const r = await apiFetch('/api/status');
     const d = await r.json();
     const k = d.keys || {};
     const suf = k.loaded_suffixes || {};
     const warns = k.warnings || [];
+    const uni = d.unified || { configured: Boolean(k.unified_configured), model_count: 0 };
+    const uniCount = Number(uni.model_count || 0);
+    const uniStatusHtml = uni.configured
+      ? `<div>Unified Free API: <strong>Connected (${uniCount} model${uniCount === 1 ? '' : 's'})</strong></div>`
+      : `<div>Unified Free API: <strong>Not configured</strong></div>`;
     const gemDisc = Array.isArray(d.gemini_discovered_models) && d.gemini_discovered_models.length
       ? `<div>Vision models: <span class="muted">${esc(d.gemini_discovered_models.join(', '))}</span></div>`
-      : '';
-    const uniDisc = Array.isArray(d.unified_discovered_models) && d.unified_discovered_models.length
-      ? `<div>Unified models: <span class="muted">${esc(d.unified_discovered_models.join(', '))}</span></div>`
       : '';
     el.innerHTML = `
       <div>Gemini: <strong>${k.gemini_healthy || 0}/${k.gemini_total || 0}</strong> <span class="muted">${esc((suf.gemini || []).join(', ') || 'none')}</span></div>
       <div>Cloudflare: <strong>${k.cloudflare_healthy || 0}/${k.cloudflare_total || 0}</strong> <span class="muted">${esc((suf.cloudflare || []).join(', ') || 'none')}</span></div>
       <div>OpenRouter: <strong>${k.openrouter_healthy || 0}/${k.openrouter_total || 0}</strong> <span class="muted">${esc((suf.openrouter || []).join(', ') || 'none')}</span></div>
-      <div>Unified API: <strong>${k.unified_healthy || 0}/${k.unified_total || 0}</strong> <span class="muted">${k.unified_configured ? 'env configured' : 'not set'}</span></div>
+      ${uniStatusHtml}
       ${gemDisc}
-      ${uniDisc}
       <div style="margin-top:4px;">IST: <strong>${esc(d.ist || '')}</strong></div>
       ${warns.length ? `<div class="status-warn">⚠️ ${warns.map(esc).join('<br/>⚠️ ')}</div>` : ''}
     `;

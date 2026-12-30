@@ -1824,12 +1824,11 @@ def _compute_route_plan(
 
     if sel == "unified-auto" or sel.startswith("unified:"):
         discovered = discover_gemini_models(gemini_keys)
-        uni_list = get_unified_models()
         if sel.startswith("unified:"):
             picked = sel.split(":", 1)[1].strip()
-            uni_models = ([picked] + [m for m in uni_list if m != picked][:2]) if picked else uni_list[:3]
+            uni_models = [picked] if picked else get_unified_models()[:3]
         else:
-            uni_models = uni_list[:3]
+            uni_models = get_unified_models()[:3]
         order = ["unified", "cloudflare", "gemini", "openrouter"]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         gem_models = discovered[:2]
@@ -2428,22 +2427,47 @@ def api_unified_models(
     }
 
 
+def _build_status_payload() -> Dict[str, Any]:
+    base_url, api_key = _get_unified_config()
+    uni_configured = bool(base_url and api_key)
+    with _GEMINI_MODELS_LOCK:
+        cached_gem = list(_GEMINI_MODELS_CACHE.get("models") or [])
+    with _UNIFIED_MODELS_LOCK:
+        cached_uni = list(_UNIFIED_MODELS_CACHE.get("models") or [])
+        cached_base = str(_UNIFIED_MODELS_CACHE.get("base_url") or "")
+    if uni_configured and (not cached_uni or cached_base != base_url):
+        # Populate 1-hour cache lazily when checking status
+        get_unified_models()
+        with _UNIFIED_MODELS_LOCK:
+            cached_uni = list(_UNIFIED_MODELS_CACHE.get("models") or [])
+    return {
+        "keys": KEY_POOL.snapshot(),
+        "ist": _now_ist_str(),
+        "unified": {
+            "configured": uni_configured,
+            "model_count": len(cached_uni) if uni_configured else 0,
+        },
+        "gemini_discovered_models": cached_gem[:6],
+        "unified_discovered_models": cached_uni if uni_configured else [],
+    }
+
+
+@app.get("/api/status")
+def api_status(
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_user(x_studio_token, authorization)
+    return _build_status_payload()
+
+
 @app.get("/api/settings/status")
 def api_settings_status(
     x_studio_token: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
     require_user(x_studio_token, authorization)
-    with _GEMINI_MODELS_LOCK:
-        cached_gem = list(_GEMINI_MODELS_CACHE.get("models") or [])
-    with _UNIFIED_MODELS_LOCK:
-        cached_uni = list(_UNIFIED_MODELS_CACHE.get("models") or [])
-    return {
-        "keys": KEY_POOL.snapshot(),
-        "ist": _now_ist_str(),
-        "gemini_discovered_models": cached_gem[:6],
-        "unified_discovered_models": cached_uni[:6],
-    }
+    return _build_status_payload()
 
 
 @app.post("/api/settings/reset-cooldowns")
