@@ -83,9 +83,11 @@ CHAT_MODELS: List[Dict[str, str]] = [
     {"id": "@cf/meta/llama-3.1-8b-instruct", "label": "Cloudflare Llama 3.1 (8B Fast)", "provider": "cloudflare"},
     {"id": "gemini-auto", "label": "Gemini (Auto Latest)", "provider": "gemini"},
     {"id": "openrouter/free", "label": "OpenRouter Auto (Free)", "provider": "openrouter"},
+    {"id": "unified-auto", "label": "Unified Free API", "provider": "unified"},
 ]
 
 GEMINI_MODELS_CACHE_TTL_SEC = 3600  # cache discovered models in memory for 1 hour
+UNIFIED_MODELS_CACHE_TTL_SEC = 3600  # cache discovered Unified API models in memory for 1 hour
 CLOUDFLARE_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
 CLOUDFLARE_TEXT_FALLBACKS = [
     "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -771,6 +773,22 @@ class KeyPoolManager:
 
         return out, loaded, warns
 
+    @staticmethod
+    def _collect_unified_config() -> Tuple[List[KeyEntry], List[str], List[str]]:
+        base_url = (os.environ.get("UNIFIED_BASE_URL") or "").strip().rstrip("/")
+        api_key = (os.environ.get("UNIFIED_API_KEY") or "").strip()
+        if base_url and not api_key:
+            msg = "UNIFIED_BASE_URL is set, but UNIFIED_API_KEY is MISSING/EMPTY!"
+            log.warning("[KeyPool] %s", msg)
+            return [], [], [msg]
+        if api_key and not base_url:
+            msg = "UNIFIED_API_KEY is set, but UNIFIED_BASE_URL is MISSING/EMPTY!"
+            log.warning("[KeyPool] %s", msg)
+            return [], [], [msg]
+        if base_url and api_key:
+            return [KeyEntry(key=api_key, label="Unified Free API", source="server", suffix="base", extra=base_url)], ["base"], []
+        return [], [], []
+
     def load_from_env(self):
         gem, gem_sufs = self._collect_simple_pool(
             "GEMINI_API_KEY", "Gemini Key", extra_vars=("GEMINI_API_KEYS", "GOOGLE_API_KEY")
@@ -779,20 +797,29 @@ class KeyPoolManager:
             "OPENROUTER_API_KEY", "OpenRouter Key", extra_vars=("OPENROUTER_API_KEYS",)
         )
         cf, cf_sufs, cf_warns = self._collect_cloudflare_strict()
+        uni, uni_sufs, uni_warns = self._collect_unified_config()
+        all_warns = cf_warns + uni_warns
 
         with self._lock:
             self.gemini = gem
             self.openrouter = orr
             self.cloudflare = cf
-            self.loaded_suffixes = {"gemini": gem_sufs, "cloudflare": cf_sufs, "openrouter": or_sufs}
-            self.warnings = cf_warns
-            for prov, pool in (("gemini", gem), ("cloudflare", cf), ("openrouter", orr)):
+            self.unified = uni
+            self.loaded_suffixes = {
+                "gemini": gem_sufs,
+                "cloudflare": cf_sufs,
+                "openrouter": or_sufs,
+                "unified": uni_sufs,
+            }
+            self.warnings = all_warns
+            for prov, pool in (("gemini", gem), ("cloudflare", cf), ("openrouter", orr), ("unified", uni)):
                 self._idx[prov] = (self._idx.get(prov, 0) % len(pool)) if pool else 0
 
         log.info("[KeyPool] Gemini loaded (%d): %s", len(gem), gem_sufs or "[]")
         log.info("[KeyPool] Cloudflare loaded (%d): %s", len(cf), cf_sufs or "[]")
         log.info("[KeyPool] OpenRouter loaded (%d): %s", len(orr), or_sufs or "[]")
-        for w in cf_warns:
+        log.info("[KeyPool] Unified Free API loaded (%d): %s", len(uni), uni_sufs or "[]")
+        for w in all_warns:
             log.warning("[KeyPool:WARN] %s", w)
 
     def _key_hash(self, provider: str, key: str, extra: str = "") -> str:
@@ -831,6 +858,8 @@ class KeyPoolManager:
             return self.gemini
         if provider == "cloudflare":
             return self.cloudflare
+        if provider == "unified":
+            return getattr(self, "unified", [])
         return self.openrouter
 
     def get_candidates(
@@ -847,6 +876,8 @@ class KeyPoolManager:
                 a, t = user_cf[0].strip(), user_cf[1].strip()
                 custom_entries.append(KeyEntry(key=t, label="Your Cloudflare AI", source="user", suffix="user", extra=a))
                 seen.add((a, t))
+        elif provider == "unified":
+            pass  # env vars only (UNIFIED_BASE_URL + UNIFIED_API_KEY)
         else:
             for i, uk in enumerate(user_keys or [], 1):
                 k = (uk or "").strip()
@@ -860,7 +891,7 @@ class KeyPoolManager:
             n = len(pool)
             rotated = [pool[(start_idx + i) % n] for i in range(n)] if n else []
 
-        if provider == "cloudflare":
+        if provider in ("cloudflare", "unified"):
             combined = custom_entries + [e for e in rotated if (e.extra, e.key) not in seen]
         else:
             combined = custom_entries + [e for e in rotated if e.key not in seen]
@@ -885,7 +916,7 @@ class KeyPoolManager:
     def reset_cooldowns(self):
         with self._lock:
             self._cooldown_cache.clear()
-            for e in self.gemini + self.cloudflare + self.openrouter:
+            for e in self.gemini + self.cloudflare + self.openrouter + getattr(self, "unified", []):
                 e.cooldown_until = 0.0
                 if e.last_status in ("rate_limited", "error", "auth_error"):
                     e.last_status = "ready"
@@ -896,19 +927,30 @@ class KeyPoolManager:
             g = [e.to_public() for e in self.gemini]
             c = [e.to_public() for e in self.cloudflare]
             o = [e.to_public() for e in self.openrouter]
+            u = [e.to_public() for e in getattr(self, "unified", [])]
             return {
                 "gemini": g,
                 "cloudflare": c,
                 "openrouter": o,
+                "unified": u,
                 "gemini_total": len(g),
                 "gemini_healthy": sum(1 for x in g if x["state"] != "cooldown"),
                 "cloudflare_total": len(c),
                 "cloudflare_healthy": sum(1 for x in c if x["state"] != "cooldown"),
                 "openrouter_total": len(o),
                 "openrouter_healthy": sum(1 for x in o if x["state"] != "cooldown"),
+                "unified_total": len(u),
+                "unified_healthy": sum(1 for x in u if x["state"] != "cooldown"),
+                "unified_configured": bool(u),
                 "loaded_suffixes": dict(self.loaded_suffixes),
                 "warnings": list(self.warnings),
             }
+
+
+def _get_unified_config() -> Tuple[str, str]:
+    base_url = (os.environ.get("UNIFIED_BASE_URL") or "").strip().rstrip("/")
+    api_key = (os.environ.get("UNIFIED_API_KEY") or "").strip()
+    return base_url, api_key
 
 
 KEY_POOL = KeyPoolManager()
@@ -1456,6 +1498,186 @@ def stream_openrouter_text(
             raise RuntimeError("Empty stream from OpenRouter")
 
 
+# ================= UNIFIED FREE API (OPENAI-COMPATIBLE, ENV VARS ONLY, 1-HOUR MODEL CACHE) =================
+_UNIFIED_MODELS_LOCK = threading.Lock()
+_UNIFIED_MODELS_CACHE: Dict[str, Any] = {"models": [], "fetched_at": 0.0, "base_url": ""}
+
+
+def invalidate_unified_models_cache():
+    with _UNIFIED_MODELS_LOCK:
+        _UNIFIED_MODELS_CACHE["models"] = []
+        _UNIFIED_MODELS_CACHE["fetched_at"] = 0.0
+        _UNIFIED_MODELS_CACHE["base_url"] = ""
+
+
+def get_unified_models(force_refresh: bool = False) -> List[str]:
+    """
+    Call GET {UNIFIED_BASE_URL}/models with Authorization: Bearer {UNIFIED_API_KEY}
+    and cache returned model IDs in memory for 1 hour.
+    Falls back to ["auto"] if unconfigured or endpoint does not support /models.
+    """
+    base_url, api_key = _get_unified_config()
+    if not base_url or not api_key:
+        return ["auto"]
+    now = time.time()
+    if not force_refresh:
+        with _UNIFIED_MODELS_LOCK:
+            cached = list(_UNIFIED_MODELS_CACHE.get("models") or [])
+            fetched_at = float(_UNIFIED_MODELS_CACHE.get("fetched_at") or 0.0)
+            cached_base = str(_UNIFIED_MODELS_CACHE.get("base_url") or "")
+            if cached and cached_base == base_url and (now - fetched_at) < UNIFIED_MODELS_CACHE_TTL_SEC:
+                return cached
+
+    url = f"{base_url}/models"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        r = requests.get(url, headers=headers, timeout=AI_REQ_TIMEOUT_SEC)
+        r.encoding = "utf-8"
+        if r.status_code != 200:
+            log.warning("[Unified:Models] HTTP %s from /models — falling back to ['auto']", r.status_code)
+            return ["auto"]
+        data = _safe_json(r)
+        raw_list = (
+            data.get("data")
+            if isinstance(data.get("data"), list)
+            else (data.get("models") if isinstance(data.get("models"), list) else [])
+        )
+        valid: List[str] = []
+        seen = set()
+        for item in raw_list:
+            if isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+            elif isinstance(item, str):
+                mid = item.strip()
+            else:
+                mid = ""
+            if mid and mid not in seen:
+                seen.add(mid)
+                valid.append(mid)
+        if not valid:
+            log.warning("[Unified:Models] Empty model list — falling back to ['auto']")
+            return ["auto"]
+        with _UNIFIED_MODELS_LOCK:
+            _UNIFIED_MODELS_CACHE["models"] = valid
+            _UNIFIED_MODELS_CACHE["fetched_at"] = time.time()
+            _UNIFIED_MODELS_CACHE["base_url"] = base_url
+        log.info("[Unified:Models] Cached %d models for 1h: %s", len(valid), valid[:10])
+        return list(valid)
+    except Exception as e:
+        log.warning("[Unified:Models] fetch failed (%s) — falling back to ['auto']", str(e)[:140])
+        return ["auto"]
+
+
+def call_unified_text(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    messages: List[Dict[str, str]],
+    system_prompt: str,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+) -> Tuple[str, str]:
+    clean_base = (base_url or "").strip().rstrip("/")
+    url = f"{clean_base}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model_id,
+        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC)
+    r.encoding = "utf-8"
+    data = _safe_json(r)
+    if r.status_code != 200:
+        msg = data.get("error", {}).get("message") if isinstance(data.get("error"), dict) else None
+        msg = msg or _decode_resp_text(r)[:200]
+        err = RuntimeError(f"HTTP {r.status_code}: {msg}")
+        err.status_code = r.status_code  # type: ignore[attr-defined]
+        err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
+        raise err
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("No choices returned from Unified Free API")
+    content = ((choices[0].get("message") or {}).get("content") or "").strip()
+    if not content:
+        raise RuntimeError("Empty content returned from Unified Free API")
+    return content, str(data.get("model") or model_id).strip()
+
+
+def stream_unified_text(
+    base_url: str,
+    api_key: str,
+    model_id: str,
+    messages: List[Dict[str, str]],
+    system_prompt: str,
+    temperature: float = 0.7,
+    max_tokens: int = 4096,
+    model_out: Optional[Dict[str, str]] = None,
+) -> Iterator[str]:
+    clean_base = (base_url or "").strip().rstrip("/")
+    url = f"{clean_base}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model_id,
+        "messages": _build_openai_messages(messages, system_prompt=system_prompt, with_sys=True),
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    with requests.post(url, headers=headers, json=payload, timeout=AI_REQ_TIMEOUT_SEC, stream=True) as r:
+        r.encoding = "utf-8"
+        if r.status_code != 200:
+            data = _safe_json(r)
+            msg = data.get("error", {}).get("message") if isinstance(data.get("error"), dict) else None
+            msg = msg or _decode_resp_text(r)[:200]
+            err = RuntimeError(f"HTTP {r.status_code}: {msg}")
+            err.status_code = r.status_code  # type: ignore[attr-defined]
+            err.retry_after = _parse_retry_after(r)  # type: ignore[attr-defined]
+            raise err
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" not in ctype:
+            data = _safe_json(r)
+            if model_out is not None and data.get("model"):
+                model_out["model"] = str(data["model"]).strip()
+            choices = data.get("choices") or []
+            txt = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            if not txt:
+                raise RuntimeError("Empty content returned from Unified Free API")
+            yield txt
+            return
+        emitted = False
+        for raw_line in r.iter_lines(decode_unicode=False):
+            if not raw_line:
+                continue
+            line = (raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, (bytes, bytearray)) else str(raw_line)).strip()
+            if not line.startswith("data:"):
+                continue
+            chunk_str = line[5:].strip()
+            if not chunk_str or chunk_str == "[DONE]":
+                continue
+            try:
+                obj = json.loads(chunk_str)
+            except Exception:
+                continue
+            if model_out is not None and obj.get("model"):
+                model_out["model"] = str(obj["model"]).strip()
+            choices = obj.get("choices") or []
+            if choices:
+                delta_txt = ((choices[0].get("delta") or {}).get("content") or "")
+                if delta_txt:
+                    emitted = True
+                    yield delta_txt
+        if not emitted:
+            raise RuntimeError("Empty stream from Unified Free API")
+
+
 # ================= DYNAMIC GEMINI MODEL DISCOVERY (1-HOUR CACHE) =================
 _GEMINI_MODELS_LOCK = threading.Lock()
 _GEMINI_MODELS_CACHE: Dict[str, Any] = {"models": [], "fetched_at": 0.0}
@@ -1580,7 +1802,7 @@ def discover_gemini_models(candidate_keys: Optional[List[str]] = None, force_ref
     return []
 
 
-# ================= SINGLE-CALL SMART ROUTER (CF -> GEMINI -> OR FOR TEXT; GEMINI -> CF -> OR VISION FOR IMAGES) =================
+# ================= SINGLE-CALL SMART ROUTER (CF -> GEMINI -> OR -> UNIFIED; GEMINI -> CF -> OR VISION) =================
 def _compute_route_plan(
     selected_model: str,
     has_image: bool,
@@ -1588,11 +1810,9 @@ def _compute_route_plan(
 ) -> Tuple[List[str], Dict[str, List[str]]]:
     sel = (selected_model or "auto").strip()
     if has_image:
-        # Try dynamically discovered Gemini vision models across all Gemini keys first,
-        # then Cloudflare Vision (@cf/meta/llama-3.2-11b-vision-instruct) across all CF accounts,
-        # then OpenRouter Vision free models as the final backup.
+        # UNTOUCHED: Gemini Vision -> Cloudflare Vision (auto-agree) -> OpenRouter Vision
         discovered = discover_gemini_models(gemini_keys)
-        if sel not in ("auto", "gemini-auto") and sel in discovered:
+        if sel not in ("auto", "gemini-auto", "unified-auto") and not sel.startswith("unified:") and sel in discovered:
             gem_models = [sel] + [m for m in discovered if m != sel]
         else:
             gem_models = list(discovered)
@@ -1602,32 +1822,58 @@ def _compute_route_plan(
             "openrouter": list(OPENROUTER_VISION_MODELS),
         }
 
+    if sel == "unified-auto" or sel.startswith("unified:"):
+        discovered = discover_gemini_models(gemini_keys)
+        uni_list = get_unified_models()
+        if sel.startswith("unified:"):
+            picked = sel.split(":", 1)[1].strip()
+            uni_models = ([picked] + [m for m in uni_list if m != picked][:2]) if picked else uni_list[:3]
+        else:
+            uni_models = uni_list[:3]
+        order = ["unified", "cloudflare", "gemini", "openrouter"]
+        cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
+        gem_models = discovered[:2]
+        or_models = OPENROUTER_TEXT_FALLBACKS[:1]
+        return order, {"unified": uni_models, "cloudflare": cf_models, "gemini": gem_models, "openrouter": or_models}
+
     if sel == "gemini-auto" or (sel != "auto" and sel.startswith("gemini-")):
         discovered = discover_gemini_models(gemini_keys)
         gem_models = ([sel] + [m for m in discovered if m != sel][:3]) if (sel != "gemini-auto" and sel in discovered) else discovered[:3]
-        order = ["gemini", "cloudflare", "openrouter"]
+        order = ["gemini", "cloudflare", "openrouter", "unified"]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = OPENROUTER_TEXT_FALLBACKS[:1]
     elif sel != "auto" and sel.startswith("@cf/"):
         discovered = discover_gemini_models(gemini_keys)
-        order = ["cloudflare", "gemini", "openrouter"]
+        order = ["cloudflare", "gemini", "openrouter", "unified"]
         gem_models = discovered[:2]
         cf_models = [sel] + [m for m in CLOUDFLARE_TEXT_FALLBACKS if m != sel][:1]
         or_models = OPENROUTER_TEXT_FALLBACKS[:1]
     elif sel != "auto" and "/" in sel:
         discovered = discover_gemini_models(gemini_keys)
-        order = ["openrouter", "cloudflare", "gemini"]
+        order = ["openrouter", "cloudflare", "gemini", "unified"]
         gem_models = discovered[:2]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         or_models = [sel] + [m for m in OPENROUTER_TEXT_FALLBACKS if m != sel][:1]
     else:
-        # Auto (Smart Best): Cloudflare Llama 3.3 (70B) -> Gemini (latest discovered) -> OpenRouter Auto (Free)
+        # Auto (Smart Best): Cloudflare Llama 3.3 (70B) -> Gemini -> OpenRouter -> Unified Free API
         discovered = discover_gemini_models(gemini_keys)
-        order = ["cloudflare", "gemini", "openrouter"]
+        order = ["cloudflare", "gemini", "openrouter", "unified"]
         cf_models = CLOUDFLARE_TEXT_FALLBACKS[:1]
         gem_models = discovered[:2]
         or_models = OPENROUTER_TEXT_FALLBACKS[:1]
-    return order, {"cloudflare": cf_models, "gemini": gem_models, "openrouter": or_models}
+    return order, {
+        "cloudflare": cf_models,
+        "gemini": gem_models,
+        "openrouter": or_models,
+        "unified": ["__lazy__"],
+    }
+
+
+def _resolve_provider_models(prov: str, models_map: Dict[str, List[str]]) -> List[str]:
+    models = models_map.get(prov) or []
+    if prov == "unified" and models == ["__lazy__"]:
+        return get_unified_models()[:1]
+    return models
 
 
 def route_ai_text(
@@ -1655,18 +1901,18 @@ def route_ai_text(
         )
 
     def _try_provider(prov: str, skip_cooling: bool) -> Optional[Dict[str, Any]]:
-        models = models_map.get(prov) or []
-        if not models:
-            attempts.append(f"{prov}: no discovered models")
-            return None
         cands = KEY_POOL.get_candidates(
             prov,
-            user_keys=ukeys.get(prov) if prov != "cloudflare" else None,
+            user_keys=ukeys.get(prov) if prov not in ("cloudflare", "unified") else None,
             user_cf=ukeys.get("cloudflare") if prov == "cloudflare" else None,
             skip_cooling=skip_cooling,
         )
         if not cands:
             attempts.append(f"{prov}: no healthy keys available")
+            return None
+        models = _resolve_provider_models(prov, models_map)
+        if not models:
+            attempts.append(f"{prov}: no discovered models")
             return None
         is_fallback = (prov != primary_prov)
         for entry in cands:
@@ -1687,6 +1933,11 @@ def route_ai_text(
                         text, actual_model = call_cloudflare_text(
                             entry.extra, entry.key, mod, messages, system_prompt,
                             image_b64=image_b64, image_mime=image_mime,
+                            temperature=temperature, max_tokens=max_tokens,
+                        )
+                    elif prov == "unified":
+                        text, actual_model = call_unified_text(
+                            entry.extra, entry.key, mod, messages, system_prompt,
                             temperature=temperature, max_tokens=max_tokens,
                         )
                     else:
@@ -1723,6 +1974,8 @@ def route_ai_text(
                     if prov == "gemini" and sc == 404 and mod == models[-1]:
                         invalidate_gemini_models_cache()
                     if prov == "openrouter" and has_image and sc in (400, 404, 429) and mod != models[-1]:
+                        continue
+                    if prov == "unified" and sc in (400, 404) and mod != models[-1]:
                         continue
                     if sc == 401:
                         auth_failed_entries.add(entry_uid)
@@ -1777,18 +2030,18 @@ def iter_ai_stream(
 
     for skip_cooling in (True, False):
         for prov in order:
-            models = models_map.get(prov) or []
-            if not models:
-                attempts.append(f"{prov}: no discovered models")
-                continue
             cands = KEY_POOL.get_candidates(
                 prov,
-                user_keys=ukeys.get(prov) if prov != "cloudflare" else None,
+                user_keys=ukeys.get(prov) if prov not in ("cloudflare", "unified") else None,
                 user_cf=ukeys.get("cloudflare") if prov == "cloudflare" else None,
                 skip_cooling=skip_cooling,
             )
             if not cands:
                 attempts.append(f"{prov}: no healthy keys")
+                continue
+            models = _resolve_provider_models(prov, models_map)
+            if not models:
+                attempts.append(f"{prov}: no discovered models")
                 continue
             is_fallback = (prov != primary_prov)
             for entry in cands:
@@ -1797,6 +2050,7 @@ def iter_ai_stream(
                     continue
                 for mod in models:
                     emitted_parts: List[str] = []
+                    model_out: Dict[str, str] = {"model": mod}
                     t0 = time.time()
                     try:
                         if prov == "gemini":
@@ -1811,6 +2065,12 @@ def iter_ai_stream(
                                 image_b64=image_b64, image_mime=image_mime,
                                 temperature=temperature, max_tokens=max_tokens,
                             )
+                        elif prov == "unified":
+                            gen = stream_unified_text(
+                                entry.extra, entry.key, mod, messages, system_prompt,
+                                temperature=temperature, max_tokens=max_tokens,
+                                model_out=model_out,
+                            )
                         else:
                             gen = stream_openrouter_text(
                                 entry.key, mod, messages, system_prompt,
@@ -1819,20 +2079,22 @@ def iter_ai_stream(
                             )
 
                         for chunk in gen:
+                            actual_mod = model_out.get("model") or mod
                             if not emitted_parts:
-                                yield {"type": "meta", "provider": prov, "model": mod, "key_label": entry.label, "fallback": is_fallback}
+                                yield {"type": "meta", "provider": prov, "model": actual_mod, "key_label": entry.label, "fallback": is_fallback}
                             emitted_parts.append(chunk)
                             yield {"type": "delta", "text": chunk}
 
                         full_text = "".join(emitted_parts).strip()
                         if not full_text:
                             raise RuntimeError("Empty response from stream")
+                        actual_mod = model_out.get("model") or mod
                         KEY_POOL.mark_entry_success(prov, entry)
                         if has_image:
-                            log.info("[AI:Vision:SUCCESS] provider=%s model=%s via %s fallback=%s in %.2fs", prov, mod, entry.label, is_fallback, time.time() - t0)
+                            log.info("[AI:Vision:SUCCESS] provider=%s model=%s via %s fallback=%s in %.2fs", prov, actual_mod, entry.label, is_fallback, time.time() - t0)
                         else:
-                            log.info("[AI:Stream:OK] %s/%s via %s fallback=%s in %.2fs", prov, mod, entry.label, is_fallback, time.time() - t0)
-                        yield {"type": "done", "reply": full_text, "provider": prov, "model": mod, "key_label": entry.label, "fallback": is_fallback}
+                            log.info("[AI:Stream:OK] %s/%s via %s fallback=%s in %.2fs", prov, actual_mod, entry.label, is_fallback, time.time() - t0)
+                        yield {"type": "done", "reply": full_text, "provider": prov, "model": actual_mod, "key_label": entry.label, "fallback": is_fallback}
                         return
                     except Exception as e:
                         sc = getattr(e, "status_code", None)
@@ -1841,7 +2103,8 @@ def iter_ai_stream(
                         attempts.append(f"{entry.label} [{mod}]: {msg[:120]}")
                         if emitted_parts:
                             partial = "".join(emitted_parts).strip()
-                            yield {"type": "done", "reply": partial, "provider": prov, "model": mod, "fallback": is_fallback, "partial": True}
+                            actual_mod = model_out.get("model") or mod
+                            yield {"type": "done", "reply": partial, "provider": prov, "model": actual_mod, "fallback": is_fallback, "partial": True}
                             return
                         if prov == "cloudflare" and sc == 401:
                             log.warning("[AI:CF:Skip401] %s skipped cleanly without stalling", entry.label)
@@ -1854,6 +2117,8 @@ def iter_ai_stream(
                         if prov == "gemini" and sc == 404 and mod == models[-1]:
                             invalidate_gemini_models_cache()
                         if prov == "openrouter" and has_image and sc in (400, 404, 429) and mod != models[-1]:
+                            continue
+                        if prov == "unified" and sc in (400, 404) and mod != models[-1]:
                             continue
                         if sc == 401:
                             auth_failed_entries.add(entry_uid)
@@ -2129,7 +2394,7 @@ def api_bootstrap(
     ks = KEY_POOL.snapshot()
     ukeys = extract_user_keys(request)
     has_ai = bool(
-        ks["gemini_total"] or ks["cloudflare_total"] or ks["openrouter_total"]
+        ks["gemini_total"] or ks["cloudflare_total"] or ks["openrouter_total"] or ks.get("unified_total")
         or ukeys["gemini"] or ukeys["cloudflare"] or ukeys["openrouter"]
     )
     return {
@@ -2143,6 +2408,26 @@ def api_bootstrap(
     }
 
 
+@app.get("/api/unified/models")
+def api_unified_models(
+    refresh: bool = False,
+    x_studio_token: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    require_user(x_studio_token, authorization)
+    base_url, api_key = _get_unified_config()
+    if not base_url or not api_key:
+        return {"configured": False, "models": ["auto"], "source": "fallback"}
+    models = get_unified_models(force_refresh=refresh)
+    with _UNIFIED_MODELS_LOCK:
+        cached = list(_UNIFIED_MODELS_CACHE.get("models") or [])
+    return {
+        "configured": True,
+        "models": models,
+        "source": "cache_or_live" if cached else "fallback",
+    }
+
+
 @app.get("/api/settings/status")
 def api_settings_status(
     x_studio_token: Optional[str] = Header(None),
@@ -2151,10 +2436,13 @@ def api_settings_status(
     require_user(x_studio_token, authorization)
     with _GEMINI_MODELS_LOCK:
         cached_gem = list(_GEMINI_MODELS_CACHE.get("models") or [])
+    with _UNIFIED_MODELS_LOCK:
+        cached_uni = list(_UNIFIED_MODELS_CACHE.get("models") or [])
     return {
         "keys": KEY_POOL.snapshot(),
         "ist": _now_ist_str(),
         "gemini_discovered_models": cached_gem[:6],
+        "unified_discovered_models": cached_uni[:6],
     }
 
 

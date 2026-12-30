@@ -26,6 +26,7 @@ const STATE = {
 
   personas: [],
   models: [],
+  unifiedModels: [],
   settings: cloneDefaults(),
 
   chats: [],
@@ -436,6 +437,7 @@ async function bootUserSession() {
 
     populateSelectors();
     applySettingsToUI();
+    loadUnifiedModels();
 
     await loadUserChats();
 
@@ -528,7 +530,29 @@ function toggleTheme() {
 
 function populateSelectors() {
   const cm = document.getElementById('chatModelSelect');
-  if (cm) cm.innerHTML = STATE.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  if (!cm) return;
+  const baseHtml = STATE.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  const uniList = Array.isArray(STATE.unifiedModels)
+    ? STATE.unifiedModels.filter((id) => id && id !== 'auto')
+    : [];
+  const uniHtml = uniList.length
+    ? `<optgroup label="Unified Free API Models">${uniList.map((id) => `<option value="unified:${esc(id)}">${esc(id)}</option>`).join('')}</optgroup>`
+    : '';
+  cm.innerHTML = baseHtml + uniHtml;
+  const cur = (STATE.settings && STATE.settings.model) || 'auto';
+  cm.value = Array.from(cm.options).some((o) => o.value === cur) ? cur : 'auto';
+}
+
+async function loadUnifiedModels() {
+  try {
+    const r = await apiFetch('/api/unified/models');
+    if (!r.ok) return;
+    const d = await r.json();
+    STATE.unifiedModels = d && d.configured && Array.isArray(d.models) ? d.models : [];
+    populateSelectors();
+  } catch (_) {
+    // non-fatal when Unified API env vars are unset or unreachable
+  }
 }
 
 function renderPersonaChips() {
@@ -662,11 +686,16 @@ async function refreshSettingsStatus() {
     const gemDisc = Array.isArray(d.gemini_discovered_models) && d.gemini_discovered_models.length
       ? `<div>Vision models: <span class="muted">${esc(d.gemini_discovered_models.join(', '))}</span></div>`
       : '';
+    const uniDisc = Array.isArray(d.unified_discovered_models) && d.unified_discovered_models.length
+      ? `<div>Unified models: <span class="muted">${esc(d.unified_discovered_models.join(', '))}</span></div>`
+      : '';
     el.innerHTML = `
       <div>Gemini: <strong>${k.gemini_healthy || 0}/${k.gemini_total || 0}</strong> <span class="muted">${esc((suf.gemini || []).join(', ') || 'none')}</span></div>
       <div>Cloudflare: <strong>${k.cloudflare_healthy || 0}/${k.cloudflare_total || 0}</strong> <span class="muted">${esc((suf.cloudflare || []).join(', ') || 'none')}</span></div>
       <div>OpenRouter: <strong>${k.openrouter_healthy || 0}/${k.openrouter_total || 0}</strong> <span class="muted">${esc((suf.openrouter || []).join(', ') || 'none')}</span></div>
+      <div>Unified API: <strong>${k.unified_healthy || 0}/${k.unified_total || 0}</strong> <span class="muted">${k.unified_configured ? 'env configured' : 'not set'}</span></div>
       ${gemDisc}
+      ${uniDisc}
       <div style="margin-top:4px;">IST: <strong>${esc(d.ist || '')}</strong></div>
       ${warns.length ? `<div class="status-warn">⚠️ ${warns.map(esc).join('<br/>⚠️ ')}</div>` : ''}
     `;
@@ -894,7 +923,8 @@ function formatShortModelName(modelId, provider = '', isFallback = false) {
   const prov = String(provider || '').trim().toLowerCase();
   if (!m) return '';
   let label = m;
-  if (prov === 'cloudflare' && m.includes('llama-3.2-11b-vision')) label = 'CF Llama 3.2 Vision';
+  if (prov === 'unified') label = m;
+  else if (prov === 'cloudflare' && m.includes('llama-3.2-11b-vision')) label = 'CF Llama 3.2 Vision';
   else if (m.includes('llama-3.3-70b') && prov !== 'openrouter') label = 'Cloudflare Llama 3.3 (70B)';
   else if (m.includes('llama-3.1-8b') && prov !== 'openrouter') label = 'Cloudflare Llama 3.1 (8B)';
   else if (m.includes('llama-3.2-11b-vision') && prov === 'openrouter') label = 'OpenRouter Llama 3.2 Vision';
